@@ -765,3 +765,29 @@ index 000000000..25b414dac
 +	token = strings.ReplaceAll(token, "~", "~0")
 +	return strings.ReplaceAll(token, "/", "~1")
 +}
+diff --git a/privacy/key.go b/privacy/key.go
+new file mode 100644
+index 0000000..d6289f2
+--- /dev/null
++++ b/privacy/key.go
+@@ -0,0 +1,20 @@
++package privacy
++
++import (
++	"os"
++	"path/filepath"
++
++	"github.com/QuantumNous/new-api/internal/privacy/redact"
++)
++
++// init pins the placeholder key before any request can mask a value. Magpie's
++// gateway does the same at startup: a keyed HMAC makes a placeholder stable
++// across restarts, so a conversation's cached prompt and signed thinking stay
++// valid when the process comes back.
++func init() {
++	path := os.Getenv("PRIVACY_REDACT_KEY_PATH")
++	if path == "" {
++		path = filepath.Join("data", "privacy-redact.key")
++	}
++	redact.SetKeyPath(path)
++}
