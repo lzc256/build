@@ -313,7 +313,7 @@ diff --git a/controller/return_path.go b/controller/return_path.go
 index 55c348e2..17e6de43 100644
 --- a/controller/return_path.go
 +++ b/controller/return_path.go
-@@ -3,10 +3,39 @@ package controller
+@@ -3,10 +3,43 @@ package controller
  import (
  	"strings"
  
@@ -324,9 +324,11 @@ index 55c348e2..17e6de43 100644
 +	"github.com/gin-gonic/gin"
  )
  
--func paymentReturnPath(suffix string) string {
--	base := strings.TrimRight(system_setting.ServerAddress, "/")
--	return base + suffix
+ func paymentReturnPath(suffix string) string {
+ 	base := strings.TrimRight(system_setting.ServerAddress, "/")
+ 	return base + suffix
+ }
++
 +// requestBaseURL returns the scheme://host[:port] the browser is currently
 +// using, so redirects and links handed to that browser stay on the address it
 +// opened. A single-address deployment is unaffected: the primary origin keeps
@@ -355,7 +357,7 @@ index 55c348e2..17e6de43 100644
 +		return configured
 +	}
 +	return origin
- }
++}
 diff --git a/controller/return_path_test.go b/controller/return_path_test.go
 index f4f499b3..b6d9d18b 100644
 --- a/controller/return_path_test.go
