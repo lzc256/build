@@ -68,12 +68,11 @@ upstream updates automatically.
   `router.Use(privacy.Middleware())` line.
 - `router/api-router.go`: one import line and one
   `privacy.RegisterAdminRoutes(adminRoute)` line.
-- `pluginkit/host.go`: two optional host functions plus `SetMaskFuncs`, so the
-  plugin module stays independent of the gateway.
+- `pluginkit/mask.go`: a small registry for the masking engine, kept apart from
+  `Configure` so a host may install it from any package's init.
 - `pluginkit/utils.go`: `utils.magpieMaskJSON` and `utils.magpieMaskPatch`,
-  backed by those host functions.
-- `privacy/plugin_host.go`: registers the masking engine with the plugin host
-  at startup.
+  backed by that registry.
+- `privacy/plugin_host.go`: installs the masking engine at startup.
 - `plugins/builtin_plugins_test.go`: add `request-mask` to the expected list.
 - Admin-only sidebar entry at `/dashboard/privacy`, i18n keys and a lazy
   component mount. There is intentionally no dashboard tab.

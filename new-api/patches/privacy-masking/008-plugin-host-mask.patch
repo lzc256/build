@@ -1,39 +1,5 @@
-diff --git a/pluginkit/host.go b/pluginkit/host.go
-index 9cf7fd546cbdbd53bfdb5741459a291dddc06d5e..3aebda288c70c31d3627ed9457c4fd06271d52fd 100644
---- a/pluginkit/host.go
-+++ b/pluginkit/host.go
-@@ -81,6 +81,12 @@ type Host struct {
- 	// ParamOverride runs utils.paramOverride; nil leaves the utility
- 	// unavailable on this host.
- 	ParamOverride ParamOverrideFunc
-+	// MaskJSON runs utils.magpieMaskJSON over a request body and its masking
-+	// metadata; nil leaves the utility unavailable on this host.
-+	MaskJSON func(body []byte, meta string) (string, error)
-+	// MaskPatch runs utils.magpieMaskPatch over a response body and its masking
-+	// metadata; nil leaves the utility unavailable on this host.
-+	MaskPatch func(body []byte, meta string) (string, error)
- 	// Debug receives the console output of plugins and other debug lines;
- 	// nil discards them.
- 	Debug func(ctx context.Context, format string, args ...any)
-@@ -112,6 +118,16 @@ func SetParamOverrideFunc(fn ParamOverrideFunc) {
- 	currentHost.Store(&host)
- }
- 
-+// SetMaskFuncs sets the functions utils.magpieMaskJSON and
-+// utils.magpieMaskPatch call and keeps the rest of the host; nil removes the
-+// utilities. The masking engine lives in the gateway, so it registers itself
-+// here instead of the pluginkit module importing it.
-+func SetMaskFuncs(jsonFn, patchFn func(body []byte, meta string) (string, error)) {
-+	host := *hostConfig()
-+	host.MaskJSON, host.MaskPatch = jsonFn, patchFn
-+	currentHost.Store(&host)
-+}
-+
- func hostConfig() *Host {
- 	return currentHost.Load()
- }
 diff --git a/pluginkit/utils.go b/pluginkit/utils.go
-index bd370efa2c5a83a86c06e27089a40efc94fc93be..0dfe69bc645caceee34f8cc585da3077a6db17c6 100644
+index bd370efa2c5a83a86c06e27089a40efc94fc93be..b5675a21997a1fcccda8262a6b3cdd23f974e8cd 100644
 --- a/pluginkit/utils.go
 +++ b/pluginkit/utils.go
 @@ -114,6 +114,44 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
@@ -41,7 +7,7 @@ index bd370efa2c5a83a86c06e27089a40efc94fc93be..0dfe69bc645caceee34f8cc585da3077
  			return moejs.Bool(HasCapability(name)), nil
  		}),
 +		"magpieMaskJSON": runtime.Function("magpieMaskJSON", 2, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-+			mask := hostConfig().MaskJSON
++			mask := maskFuncs().JSON
 +			if mask == nil {
 +				return moejs.Undefined(), fmt.Errorf("utils.magpieMaskJSON is not available on this host")
 +			}
@@ -60,7 +26,7 @@ index bd370efa2c5a83a86c06e27089a40efc94fc93be..0dfe69bc645caceee34f8cc585da3077
 +			return moejs.String(masked), nil
 +		}),
 +		"magpieMaskPatch": runtime.Function("magpieMaskPatch", 2, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-+			mask := hostConfig().MaskPatch
++			mask := maskFuncs().Patch
 +			if mask == nil {
 +				return moejs.Undefined(), fmt.Errorf("utils.magpieMaskPatch is not available on this host")
 +			}
@@ -81,6 +47,43 @@ index bd370efa2c5a83a86c06e27089a40efc94fc93be..0dfe69bc645caceee34f8cc585da3077
  		"json": jsonTools,
  		"unixNow": runtime.Function("unixNow", 0, func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
  			return moejs.Int(now().Unix()), nil
+diff --git a/pluginkit/mask.go b/pluginkit/mask.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5058ab06e228910a9551c1063b11625f633fe8cf
+--- /dev/null
++++ b/pluginkit/mask.go
+@@ -0,0 +1,31 @@
++package pluginkit
++
++import "sync/atomic"
++
++// MaskFuncs is the masking engine behind utils.magpieMaskJSON and
++// utils.magpieMaskPatch. A nil member leaves that utility unavailable.
++type MaskFuncs struct {
++	JSON  func(body []byte, meta string) (string, error)
++	Patch func(body []byte, meta string) (string, error)
++}
++
++var currentMask atomic.Pointer[MaskFuncs]
++
++// SetMaskFuncs installs the masking engine the plugin utilities call. The
++// engine lives in the gateway, so it registers itself here instead of the
++// pluginkit module importing it. It is deliberately independent of Configure:
++// whichever package's init runs last, the engine stays installed.
++func SetMaskFuncs(jsonFn, patchFn func(body []byte, meta string) (string, error)) {
++	if jsonFn == nil && patchFn == nil {
++		currentMask.Store(nil)
++		return
++	}
++	currentMask.Store(&MaskFuncs{JSON: jsonFn, Patch: patchFn})
++}
++
++func maskFuncs() *MaskFuncs {
++	if funcs := currentMask.Load(); funcs != nil {
++		return funcs
++	}
++	return &MaskFuncs{}
++}
 diff --git a/privacy/plugin_host.go b/privacy/plugin_host.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..5006908cebff061be7582849d88d2f6d46954e3e
