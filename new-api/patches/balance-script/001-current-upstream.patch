@@ -1288,10 +1288,10 @@ index d044a45d8..ed9a44af4 100644
      request: 'idle',
      other: 'idle',
 diff --git a/web/src/features/channels/lib/channel-form.ts b/web/src/features/channels/lib/channel-form.ts
-index 906d915b9..23c5a3326 100644
+index 8e370dddeddf6a034387c18bd4893b0cf2af7dd2..00b1aeec84c3ca41b77ba05814a83a39e9d73f2f 100644
 --- a/web/src/features/channels/lib/channel-form.ts
 +++ b/web/src/features/channels/lib/channel-form.ts
-@@ -304,6 +304,7 @@ export const channelFormSchema = z
+@@ -307,6 +307,7 @@ export const channelFormSchema = z
        .record(z.string(), z.unknown())
        .nullable()
        .optional(),
@@ -1299,40 +1299,40 @@ index 906d915b9..23c5a3326 100644
    })
    .superRefine((data, ctx) => {
      if (
-@@ -502,6 +503,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
-   advanced_custom: '',
+@@ -506,6 +507,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
    plugin_config: {},
+   plugin_routes: {},
    plugin_config_draft: null,
 +  balance_script: '',
  }
  
  // ============================================================================
-@@ -586,6 +588,7 @@ export function transformChannelToFormDefaults(
-   let upstreamModelUpdateIgnoredModels = ''
+@@ -591,6 +593,7 @@ export function transformChannelToFormDefaults(
    let advancedCustom = ''
    let pluginConfig: Record<string, unknown> = {}
+   let pluginRoutes: Record<string, boolean> = {}
 +  let balanceScript = ''
  
    if (channel.settings) {
      try {
-@@ -622,6 +625,7 @@ export function transformChannelToFormDefaults(
-       if (isJsonObjectValue(parsed.plugin_config)) {
-         pluginConfig = parsed.plugin_config
+@@ -634,6 +637,7 @@ export function transformChannelToFormDefaults(
+           )
+         )
        }
 +      balanceScript = parsed.balance_script || ''
      } catch (error) {
        // eslint-disable-next-line no-console
        console.error('Failed to parse channel settings:', error)
-@@ -679,6 +683,7 @@ export function transformChannelToFormDefaults(
-     advanced_custom: advancedCustom,
+@@ -692,6 +696,7 @@ export function transformChannelToFormDefaults(
      plugin_config: pluginConfig,
+     plugin_routes: pluginRoutes,
      plugin_config_draft: null,
 +    balance_script: balanceScript,
    }
  }
  
-@@ -897,6 +902,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
-     delete settingsObj.plugin_config
+@@ -918,6 +923,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
+     delete settingsObj.plugin_routes
    }
  
 +  // Custom balance script (JavaScript) — applies to any channel type
