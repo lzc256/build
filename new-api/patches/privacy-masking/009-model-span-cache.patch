@@ -1,0 +1,184 @@
+diff --git a/privacy/model.go b/privacy/model.go
+index 05d43af978caf4b5c27ada5431546a0045e831d6..2d937159d16c6e7ba8bd4dece35c7e86d9a29d51 100644
+--- a/privacy/model.go
++++ b/privacy/model.go
+@@ -1,6 +1,7 @@
+ package privacy
+ 
+ import (
++	"container/list"
+ 	"context"
+ 	"crypto/sha256"
+ 	"encoding/hex"
+@@ -354,18 +355,41 @@ func (m *astrlinkManager) find(texts []string) [][]redact.Found {
+ 	if len(texts) == 0 {
+ 		return nil
+ 	}
+-	m.loadMu.Lock()
++	model := m.current()
++	if model == nil {
++		model = m.load()
++		if model == nil {
++			return nil
++		}
++	}
++	return guardFind(model, texts)
++}
++
++// current is the loaded model, marked used for the idle timer. It never waits
++// for a load in progress.
++func (m *astrlinkManager) current() *guard.Model {
+ 	m.mu.Lock()
+-	model := m.loaded
+-	if model != nil {
+-		m.touchLocked()
+-		m.mu.Unlock()
+-		m.loadMu.Unlock()
+-		return guardFind(model, texts)
++	defer m.mu.Unlock()
++	if m.loaded == nil {
++		return nil
+ 	}
++	m.touchLocked()
++	return m.loaded
++}
++
++// load reads the model once for every caller waiting for it. It holds loadMu,
++// which unload waits on, but nothing a request's own read needs: a text is
++// read outside every lock, so concurrent requests never queue behind each
++// other's inference.
++func (m *astrlinkManager) load() *guard.Model {
++	m.loadMu.Lock()
++	defer m.loadMu.Unlock()
++	if model := m.current(); model != nil {
++		return model
++	}
++	m.mu.Lock()
+ 	if !m.installedLocked() {
+ 		m.mu.Unlock()
+-		m.loadMu.Unlock()
+ 		return nil
+ 	}
+ 	dir := m.modelDirLocked()
+@@ -374,21 +398,19 @@ func (m *astrlinkManager) find(texts []string) [][]redact.Found {
+ 	m.mu.Unlock()
+ 
+ 	model, err := guard.Load(dir)
++
+ 	m.mu.Lock()
++	defer m.mu.Unlock()
+ 	if err != nil {
+ 		m.state = "error"
+ 		m.err = err.Error()
+-		m.mu.Unlock()
+-		m.loadMu.Unlock()
+ 		return nil
+ 	}
+ 	m.loaded = model
+ 	m.state = "loaded"
+ 	m.err = ""
+ 	m.touchLocked()
+-	m.mu.Unlock()
+-	m.loadMu.Unlock()
+-	return guardFind(model, texts)
++	return model
+ }
+ 
+ func guardFind(model *guard.Model, texts []string) (out [][]redact.Found) {
+@@ -399,22 +421,95 @@ func guardFind(model *guard.Model, texts []string) (out [][]redact.Found) {
+ 	}()
+ 	out = make([][]redact.Found, len(texts))
+ 	for i, text := range texts {
++		if spans, ok := modelSpans.get(text); ok {
++			out[i] = spans
++			continue
++		}
++		var spans []redact.Found
+ 		for _, span := range model.Find(text) {
+ 			label := astrlinkLabel(span.Label)
+ 			if label == "" {
+ 				continue
+ 			}
+-			out[i] = append(out[i], redact.Found{
++			spans = append(spans, redact.Found{
+ 				Start: span.Start,
+ 				End:   span.End,
+ 				Label: label,
+ 				Score: span.Score,
+ 			})
+ 		}
++		modelSpans.put(text, spans)
++		out[i] = spans
+ 	}
+ 	return out
+ }
+ 
++// spanCache remembers what the model found in a text. A chat request repeats
++// the whole conversation, so without it every turn reads the history through
++// the classifier again; with it only the new text is read, and the words that
++// hold nothing (most of a conversation) are answered from memory.
++//
++// A key is the text itself, so a finding can never be applied to another text,
++// and the pinned model and tokenizer never change at runtime: nothing has to
++// be invalidated when the model is unloaded, only evicted by size.
++type spanCache struct {
++	mu       sync.Mutex
++	maxBytes int
++	bytes    int
++	order    *list.List
++	entries  map[string]*list.Element
++}
++
++type spanEntry struct {
++	text  string
++	size  int
++	spans []redact.Found
++}
++
++// maxSpanCacheBytes bounds the texts remembered: a session's history, not the
++// whole server's traffic.
++const maxSpanCacheBytes = 24 << 20
++
++var modelSpans = &spanCache{maxBytes: maxSpanCacheBytes, order: list.New(), entries: map[string]*list.Element{}}
++
++func (c *spanCache) get(text string) ([]redact.Found, bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	element, ok := c.entries[text]
++	if !ok {
++		return nil, false
++	}
++	c.order.MoveToFront(element)
++	return element.Value.(*spanEntry).spans, true
++}
++
++func (c *spanCache) put(text string, spans []redact.Found) {
++	// A text over the whole budget is never a repeat worth remembering.
++	size := len(text) + len(spans)*32
++	if size > c.maxBytes {
++		return
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if element, ok := c.entries[text]; ok {
++		c.order.MoveToFront(element)
++		return
++	}
++	entry := &spanEntry{text: text, size: size, spans: spans}
++	c.entries[text] = c.order.PushFront(entry)
++	c.bytes += size
++	for c.bytes > c.maxBytes {
++		last := c.order.Back()
++		if last == nil {
++			break
++		}
++		old := last.Value.(*spanEntry)
++		c.order.Remove(last)
++		delete(c.entries, old.text)
++		c.bytes -= old.size
++	}
++}
++
+ func astrlinkLabel(label string) string {
+ 	switch label {
+ 	case "email":

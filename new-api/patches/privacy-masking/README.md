@@ -127,6 +127,21 @@ The optional local model is a pure-Go int8 ONNX classifier, so no native
 - idle unload: 10 minutes by default; `0` keeps it loaded
 - the first masked request after download loads the model lazily
 - if loading fails, masking continues with rules and configured names
+- if loading fails, masking continues with rules and configured names
+
+### Cost
+
+The rule engine is cheap: about 0.7 ms for a 25 KB Claude Code request. The
+model is the expensive part, so `009-model-span-cache.patch` keeps its findings
+per text in a 24 MB LRU:
+
+- a chat request repeats the whole conversation, so a warm session only reads
+  its new text through the classifier; 784 KB of remembered history answers in
+  about 20 µs
+- findings are keyed by the text itself and the model files are pinned, so a
+  hit can never apply to another text and nothing needs invalidating on unload
+- a text is read outside every lock: concurrent requests no longer queue behind
+  one another's inference, only behind a model (re)load
 
 Admin API endpoints:
 
