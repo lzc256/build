@@ -1,11 +1,11 @@
 diff --git a/src/worker/crawler.go b/src/worker/crawler.go
-index b501ec3..cdd944b 100644
+index a82b8300015f3ca63964725ac71943005babc15c..4b91d64a346796ae6644d0f78754cac9633b6ad9 100644
 --- a/src/worker/crawler.go
 +++ b/src/worker/crawler.go
-@@ -200,7 +200,7 @@ func listItems(f model.Feed, db storage.Storage) ([]model.Item, error) {
- 			LastRefreshed:    &now,
- 		})
+@@ -193,7 +193,7 @@ func listItems(c *http.Client, f model.Feed) ([]model.Item, error) {
+ 		return nil, err
  	}
+ 
 -	return ConvertItems(feed.Items, f), nil
 +	return FilterItems(ConvertItems(feed.Items, f)), nil
  }
