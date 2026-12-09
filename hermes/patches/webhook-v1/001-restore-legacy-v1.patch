@@ -1,5 +1,5 @@
 diff --git a/gateway/platforms/webhook.py b/gateway/platforms/webhook.py
-index 9c7ee6f..87b8246 100644
+index aae1e96384cc6eddeab10cbf099a1458370fb31d..49aca7a1b61a0d869ebd6fe497c5b24a96afca19 100644
 --- a/gateway/platforms/webhook.py
 +++ b/gateway/platforms/webhook.py
 @@ -7,7 +7,7 @@ job per event; the rendered prompt is transient per-run context; exclusive with
@@ -9,9 +9,9 @@ index 9c7ee6f..87b8246 100644
 -replay protection; body-only V1 is rejected because its signature never expires."""
 +replay protection; body-only V1 is deprecated but accepted with a warning."""
  
- import asyncio
- import base64
-@@ -64,7 +64,8 @@ _DYNAMIC_ROUTES_FILENAME = "webhook_subscriptions.json"
+ from __future__ import annotations
+ 
+@@ -67,7 +67,8 @@ _DYNAMIC_ROUTES_FILENAME = "webhook_subscriptions.json"
  _RATE_WINDOW_SECONDS = 60.0
  # Hosts that only serve same-machine connections; anything else is a public bind.
  _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "ip6-localhost", "ip6-loopback"})
@@ -21,7 +21,7 @@ index 9c7ee6f..87b8246 100644
  _SIGNATURE_SCHEMES: dict[str, frozenset[str]] = {
      "generic": frozenset({"v2", "standard"}),
      "github": frozenset({"github"}),
-@@ -902,14 +903,28 @@ class WebhookAdapter(BasePlatformAdapter):
+@@ -914,14 +915,28 @@ class WebhookAdapter(BasePlatformAdapter):
              logger.debug("[webhook] Secret configured but no signature header found")
              return False
          if family == "v1":
