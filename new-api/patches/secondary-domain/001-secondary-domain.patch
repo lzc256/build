@@ -202,10 +202,11 @@ index de465bc7..f41197b1 100644
  		}
  	}
 diff --git a/controller/misc.go b/controller/misc.go
-index e75331ef..d6c411df 100644
+diff --git a/controller/misc.go b/controller/misc.go
+index 0669dc49990f4a70b89897a7d416c493dbdda35f..77b25e0aa877172ebdb2cc2e87169c9c71d604d4 100644
 --- a/controller/misc.go
 +++ b/controller/misc.go
-@@ -168,6 +168,11 @@ func GetStatus(c *gin.Context) {
+@@ -169,6 +169,11 @@ func GetStatus(c *gin.Context) {
  		data["custom_oauth_providers"] = providersInfo
  	}
  
@@ -217,18 +218,17 @@ index e75331ef..d6c411df 100644
  	c.JSON(http.StatusOK, gin.H{
  		"success": true,
  		"message": "",
-@@ -260,7 +265,9 @@ func SendPasswordResetEmail(c *gin.Context) {
- 	if user, err := model.GetUniqueUserByEmail(email); err == nil {
- 		code := common.GenerateVerificationCode(0)
- 		common.RegisterVerificationCodeWithKey(email, code, common.PasswordResetPurpose)
--		link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", system_setting.ServerAddress, email, code)
-+		// The reset page exists on every domain, so the link follows the one the
-+		// request came through instead of naming the primary address.
-+		link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", requestBaseURL(c), email, code)
- 		lang := user.GetSetting().Language
- 		if lang == "" {
- 			lang = i18n.StatedLang(c)
-diff --git a/controller/oauth.go b/controller/oauth.go
+@@ -263,7 +268,9 @@ func SendPasswordResetEmail(c *gin.Context) {
+ 		if storedEmail != "" && storedEmail == email {
+ 			code := common.GenerateVerificationCode(0)
+ 			common.RegisterVerificationCodeWithKey(storedEmail, code, common.PasswordResetPurpose)
+-			link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", system_setting.ServerAddress, url.QueryEscape(storedEmail), url.QueryEscape(code))
++			// The reset page exists on every domain, so the link follows the one the
++			// request came through instead of naming the primary address.
++			link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", requestBaseURL(c), url.QueryEscape(storedEmail), url.QueryEscape(code))
+ 			lang := user.GetSetting().Language
+ 			if lang == "" {
+ 				lang = i18n.StatedLang(c)
 index ee8e3561..11447c41 100644
 --- a/controller/oauth.go
 +++ b/controller/oauth.go
