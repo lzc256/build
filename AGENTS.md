@@ -47,7 +47,6 @@ git -C project-src diff
 | `stealthpanda-build.yml` | `we-be/stealthpanda` | 二进制 |
 | `netbird-build.yml` | `netbirdio/netbird` | `netbird-anet-linux-arm64` |
 | `firefly-docker.yml` | `firefly-iii/firefly-iii` | Docker 镜像 |
-| `schildi-next-build.yml` | `SchildiChat/schildichat-android-next` | APK（`fdroidScDefaultRelease`） |
 | `dujiao-next-build.yml` | `dujiao-next/dujiao-next` | Docker 镜像（`dujiao-next` / `dujiao-next-<short>`） |
 | `other-build.yml` | 模板 | — |
 
