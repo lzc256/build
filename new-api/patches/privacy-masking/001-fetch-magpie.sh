@@ -38,7 +38,11 @@ echo "Magpie commit: $MAGPIE_COMMIT"
 REDACT_DST="$TARGET/internal/privacy/redact"
 LAZYRE_DST="$TARGET/internal/privacy/lazyre"
 GUARD_DST="$TARGET/internal/privacy/guard"
+STUB_SUBDIRS="steady guard/levelzero"
 mkdir -p "$REDACT_DST" "$LAZYRE_DST" "$GUARD_DST/coreml"
+for sub in $STUB_SUBDIRS; do
+    mkdir -p "$TARGET/internal/privacy/$sub"
+done
 
 # Production files only: magpie's redact tests pull in optional model/pii
 # packages we deliberately do not build.
@@ -71,12 +75,27 @@ for f in "$MAGPIE_DIR"/internal/pii/guard/coreml/*.go; do
     cp "$f" "$GUARD_DST/coreml/"
 done
 
+# magpie's redact and guard code also reads its steady (file replacement safe
+# on Windows) and Level Zero (Intel NPU) helpers. Production files only, as
+# their tests use magpie's test harness.
+for f in "$MAGPIE_DIR"/internal/steady/*.go; do
+    case "$(basename "$f")" in
+        *_test.go) continue ;;
+    esac
+    cp "$f" "$TARGET/internal/privacy/steady/"
+done
+for f in "$MAGPIE_DIR"/internal/pii/guard/levelzero/*.go; do
+    case "$(basename "$f")" in
+        *_test.go) continue ;;
+    esac
+    cp "$f" "$GUARD_DST/levelzero/"
+done
 # Rewrite magpie's internal import to its new location under new-api.
 find "$TARGET/internal/privacy" -type f -name '*.go' -print0 | \
     xargs -0 perl -pi -e \
-    's{github\.com/yetone/magpie/internal/lazyre}{github.com/QuantumNous/new-api/internal/privacy/lazyre}g'
+    's{github\.com/yetone/magpie/internal/lazyre}{github.com/QuantumNous/new-api/internal/privacy/lazyre}g; s{github\.com/yetone/magpie/internal/steady}{github.com/QuantumNous/new-api/internal/privacy/steady}g'
 perl -pi -e \
-    's{github\.com/yetone/magpie/internal/pii/guard/coreml}{github.com/QuantumNous/new-api/internal/privacy/guard/coreml}g' \
+    's{github\.com/yetone/magpie/internal/pii/guard/coreml}{github.com/QuantumNous/new-api/internal/privacy/guard/coreml}g; s{github\.com/yetone/magpie/internal/pii/guard/levelzero}{github.com/QuantumNous/new-api/internal/privacy/guard/levelzero}g' \
     "$GUARD_DST"/*.go
 
 # NOTICE is generated because the commit comes from MAGPIE_REF at build time.

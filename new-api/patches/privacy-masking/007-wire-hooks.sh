@@ -37,18 +37,10 @@ fi
 grep -q 'privacy.RegisterAdminRoutes' "$API_ROUTER" || { echo "failed to add privacy admin hook" >&2; exit 1; }
 
 # ---------------------------------------------------------- jsplugin -------
-UTILS="$TARGET/pkg/jsplugin/utils.go"
-if ! grep -q '"github.com/QuantumNous/new-api/privacy"' "$UTILS"; then
-    perl -0pi -e 's#(\t"github\.com/MoeForge/moejs"\n)#$1\t"github.com/QuantumNous/new-api/privacy"\n#' "$UTILS"
-fi
-if ! grep -q 'magpieMaskJSON' "$UTILS"; then
-    perl -0pi -e 's#(\t\t"hasCapability": runtime\.Function\("hasCapability", 1, func\(r \*moejs\.Realm, _ moejs\.Value, args \[\]moejs\.Value\) \(moejs\.Value, error\) \{\n\t\t\tname, err := stringValue\(r, moejs\.Arg\(args, 0\)\)\n\t\t\tif err != nil \{\n\t\t\t\treturn moejs\.Undefined\(\), err\n\t\t\t\}\n\t\t\treturn moejs\.Bool\(HasCapability\(name\)\), nil\n\t\t\}\),\n)#$1\t\t"magpieMaskJSON": runtime.Function("magpieMaskJSON", 2, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {\n\t\t\tbody, err := stringValue(r, moejs.Arg(args, 0))\n\t\t\tif err != nil {\n\t\t\t\treturn moejs.Undefined(), r.TypeError("utils.magpieMaskJSON body must be a string")\n\t\t\t}\n\t\t\tmeta, err := stringValue(r, moejs.Arg(args, 1))\n\t\t\tif err != nil {\n\t\t\t\treturn moejs.Undefined(), r.TypeError("utils.magpieMaskJSON metadata must be a string")\n\t\t\t}\n\t\t\tmasked, err := privacy.MaskJSONForJS([]byte(body), meta)\n\t\t\tif err != nil {\n\t\t\t\treturn moejs.Undefined(), err\n\t\t\t}\n\t\t\treturn moejs.String(masked), nil\n\t\t}),\n#' "$UTILS"
-fi
-if ! grep -q 'magpieMaskPatch' "$UTILS"; then
-    perl -0pi -e 's#(\t\t\tmasked, err := privacy\.MaskJSONForJS\(\[\]byte\(body\), meta\)\n\t\t\tif err != nil \{\n\t\t\t\treturn moejs\.Undefined\(\), err\n\t\t\t\}\n\t\t\treturn moejs\.String\(masked\), nil\n\t\t\}\),\n)#$1\t\t"magpieMaskPatch": runtime.Function("magpieMaskPatch", 2, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {\n\t\t\tbody, err := stringValue(r, moejs.Arg(args, 0))\n\t\t\tif err != nil {\n\t\t\t\treturn moejs.Undefined(), r.TypeError("utils.magpieMaskPatch body must be a string")\n\t\t\t}\n\t\t\tmeta, err := stringValue(r, moejs.Arg(args, 1))\n\t\t\tif err != nil {\n\t\t\t\treturn moejs.Undefined(), r.TypeError("utils.magpieMaskPatch metadata must be a string")\n\t\t\t}\n\t\t\tpatch, err := privacy.MaskPatchForJS([]byte(body), meta)\n\t\t\tif err != nil {\n\t\t\t\treturn moejs.Undefined(), err\n\t\t\t}\n\t\t\treturn moejs.String(patch), nil\n\t\t}),\n#' "$UTILS"
-fi
-grep -q 'magpieMaskJSON' "$UTILS" && grep -q 'magpieMaskPatch' "$UTILS" || { echo "failed to inject magpie host functions" >&2; exit 1; }
-
+# The plugin host lives in the pluginkit module and cannot import this package,
+# so the masking utilities are registered with it at startup by
+# privacy/plugin_host.go (008-plugin-host-mask.patch) instead of being injected
+# into the runtime here.
 # --------------------------------------------------- upstream test list ---
 TEST_FILE="$TARGET/plugins/builtin_plugins_test.go"
 if [ -f "$TEST_FILE" ] && ! grep -q '"request-mask"' "$TEST_FILE"; then
