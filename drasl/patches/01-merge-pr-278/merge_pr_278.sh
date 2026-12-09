@@ -36,7 +36,10 @@ fi
 if ! grep -q 'FriendsETagStore' main.go; then
     perl -i -0pe 's/(HeartbeatSaltMap\s+map\[ServerKey\]heartbeatSaltEntry\n)/$1\tPresenceStore *PresenceStore\n\tFriendsETagStore *FriendsETagStore\n\tFriendshipLocks *friendshipLocks\n\tSignalingHub *SignalingHub\n\tTURN *embeddedTURN\n/' main.go
 fi
-if ! grep -q 'FriendsETagStore: NewFriendsETagStore' main.go; then
+# The PR's own main.go is gofmt-aligned, so the literal fields it already adds
+# are spelled with column padding: match on the name and opening call instead of
+# an exact single-space form, or the insert below duplicates every field.
+if ! grep -Eq 'FriendsETagStore:[[:space:]]+NewFriendsETagStore\(' main.go; then
     perl -i -0pe 's/(HeartbeatLruList:\s+heartbeatLruList,\n)/$1\t\tPresenceStore: NewPresenceStore(),\n\t\tFriendsETagStore: NewFriendsETagStore(),\n\t\tFriendshipLocks: newFriendshipLocks(),\n\t\tSignalingHub: NewSignalingHub(),\n/' main.go
 fi
 # Always normalize the non-persisted client token field. A simple global grep
