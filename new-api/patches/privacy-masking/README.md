@@ -131,9 +131,16 @@ The optional local model is a pure-Go int8 ONNX classifier, so no native
 
 ### Cost
 
-The rule engine is cheap: about 0.7 ms for a 25 KB Claude Code request. The
-model is the expensive part, so `009-model-span-cache.patch` keeps its findings
-per text in a 24 MB LRU:
+The rules are cheap per byte but not per text: about 6 µs for a short JSON
+string, because every rule is tried on it. A Claude Code request holds
+thousands of them, so on one core the masking of a 1 MB body is a few hundred
+milliseconds, and that body is mostly history the previous turn already read.
+
+Two caches fix that. Magpie remembers what the rules found per text, but only
+from 256 bytes up, so `001-fetch-magpie.sh` lowers its threshold to 2 bytes: a
+repeated 1.1 MB request drops from 120 ms to 42 ms cold and 31 ms warm, and a
+first read is not slower. `009-model-span-cache.patch` does the same for the
+local model, in a 24 MB LRU:
 
 - a chat request repeats the whole conversation, so a warm session only reads
   its new text through the classifier; 784 KB of remembered history answers in
@@ -142,6 +149,14 @@ per text in a 24 MB LRU:
   hit can never apply to another text and nothing needs invalidating on unload
 - a text is read outside every lock: concurrent requests no longer queue behind
   one another's inference, only behind a model (re)load
+
+To see where a request's time goes, `010-mask-slow-log.patch` logs one that
+takes longer than `PRIVACY_MASK_SLOW_MS` (default 100, `0` off, negative every
+request):
+
+```
+request-mask took 412ms over 1184930 bytes (masked 1185011 bytes, 96 hits, model=false, names=0)
+```
 
 Admin API endpoints:
 

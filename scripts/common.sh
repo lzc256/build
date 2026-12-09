@@ -99,12 +99,21 @@ apply_patch() {
         case "$entry" in
             *.patch)
                 echo "Applying: $(basename "$entry")"
-                git -C "$target_dir" apply --3way "$entry"
+                # set -e is off while a function runs inside an && list, so
+                # every failure is checked: a patch that half applies must
+                # not 'succeed' and fail the build much later.
+                if ! git -C "$target_dir" apply --3way "$entry"; then
+                    echo "Error: $(basename "$entry") did not apply" >&2
+                    return 1
+                fi
                 ;;
             *.sh)
                 echo "Executing: $(basename "$entry")"
                 chmod +x "$entry"
-                "$entry" "$target_dir"
+                if ! "$entry" "$target_dir"; then
+                    echo "Error: $(basename "$entry") failed" >&2
+                    return 1
+                fi
                 ;;
         esac
     done

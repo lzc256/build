@@ -1,0 +1,61 @@
+diff --git a/privacy/plugin.go b/privacy/plugin.go
+index 9ef0fb307a195e67a1db895acb28b99994e42547..6f5bc054a93126c8b6af9f8cc924caf4e97076ad 100644
+--- a/privacy/plugin.go
++++ b/privacy/plugin.go
+@@ -4,10 +4,13 @@ import (
+ 	"bytes"
+ 	"encoding/json"
+ 	"fmt"
++	"os"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
++	"time"
+ 
++	"github.com/QuantumNous/new-api/common"
+ 	"github.com/QuantumNous/new-api/internal/privacy/redact"
+ )
+ 
+@@ -71,7 +74,10 @@ func maskJSONWithMeta(body []byte, metaJSON string) ([]byte, MaskEvent, error) {
+ 		return nil, MaskEvent{}, err
+ 	}
+ 	base := MaskEvent{RequestID: nextRequestID(), Path: meta.Path, Model: meta.Model, UserID: meta.UserID}
++	started := time.Now()
++	hits := 0
+ 	opts.Seen = func(h redact.Hit) {
++		hits++
+ 		e := base
+ 		e.Kind = h.Kind
+ 		e.By = h.By
+@@ -82,9 +88,31 @@ func maskJSONWithMeta(body []byte, metaJSON string) ([]byte, MaskEvent, error) {
+ 		insights.record(e)
+ 	}
+ 	masked, _ := redact.MaskJSON(body, opts)
++	logSlowMask(started, body, masked, opts, hits)
+ 	return masked, base, nil
+ }
+ 
++// maskSlowMs is how long one request may take before it is logged, from
++// PRIVACY_MASK_SLOW_MS (0 logs none, a negative value logs every request).
++// A masked request is normally a few milliseconds; a machine that reports
++// hundreds of them per request needs a record of what it was given.
++func maskSlowMs() int {
++	if v, err := strconv.Atoi(os.Getenv("PRIVACY_MASK_SLOW_MS")); err == nil {
++		return v
++	}
++	return 100
++}
++
++func logSlowMask(started time.Time, body, masked []byte, opts redact.Options, hits int) {
++	slow := maskSlowMs()
++	elapsed := time.Since(started)
++	if slow == 0 || (slow > 0 && elapsed < time.Duration(slow)*time.Millisecond) {
++		return
++	}
++	common.SysLog(common.LogText("request-mask took %dms over %d bytes (masked %d bytes, %d hits, model=%t, names=%d)",
++		elapsed.Milliseconds(), len(body), len(masked), hits, opts.Model != nil, len(opts.Words)))
++}
++
+ // MaskJSONForJS is kept for diagnostics and tests. The plugin itself uses
+ // MaskPatchForJS so that media placeholders are never sent back in an effect.
+ func MaskJSONForJS(body []byte, metaJSON string) (string, error) {
