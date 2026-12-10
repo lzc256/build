@@ -1,82 +1,41 @@
-From ce955e02fff1abcc2978a91d38e5e055bf7c1bbd Mon Sep 17 00:00:00 2001
-From: lzc256 <i@lzc256.com>
-Date: Mon, 22 Jun 2026 19:10:56 +0800
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lzc256 <lzc256@users.noreply.github.com>
+Date: Wed, 10 Dec 2026 11:00:00 +0800
 Subject: [PATCH] Add Loki.android mode with debug trace
 
 - Use -DLoki.android=true as unified Android compat switch
 - Skips appendToBootstrapClassLoaderSearch (crashes on Android aarch64)
 - Keeps retransformClasses() intact (confirmed working on Android)
-- Adds [TRACE] debug logging throughout premain/earlyInit
+- Adds [TRACE] debug logging around the crash-prone calls
 - Adds [android] prefixed warnings when android mode is active
 ---
- src/main/java/org/unmojang/loki/Loki.java     | 23 ++++++++++++++++
- src/main/java/org/unmojang/loki/LokiUtil.java | 26 ++++++++++++++++---
- 2 files changed, 45 insertions(+), 4 deletions(-)
-
 diff --git a/src/main/java/org/unmojang/loki/Loki.java b/src/main/java/org/unmojang/loki/Loki.java
-index ffc0c25..172e062 100644
+index 7e2194aaec004d59ae44a604aeebe8e7df15ed77..26e3f862a4c9bc70acfd3f87ee2744f3a5d0f100 100644
 --- a/src/main/java/org/unmojang/loki/Loki.java
 +++ b/src/main/java/org/unmojang/loki/Loki.java
-@@ -10,6 +10,7 @@ public class Loki {
+@@ -9,6 +9,7 @@ public class Loki {
+     public static final NilLogger log = NilLogger.get("Loki");
  
-     public static final Boolean chat_restrictions =  Boolean.getBoolean("Loki.chat_restrictions");
-     public static Boolean disable_factory = Boolean.getBoolean("Loki.disable_factory");
-+    public static final Boolean android = Boolean.getBoolean("Loki.android");
-     public static final Boolean disable_profile_lookup = Boolean.getBoolean("Loki.disable_profile_lookup");
-     public static final Boolean enable_patchy =  Boolean.getBoolean("Loki.enable_patchy");
-     public static final Boolean enable_snooper =  Boolean.getBoolean("Loki.enable_snooper");
-@@ -21,19 +22,28 @@ public class Loki {
+     public static final boolean auto_update = Boolean.getBoolean("Loki.auto_update");
++    public static final boolean android = Boolean.getBoolean("Loki.android");
+     public static final boolean chat_restrictions =  Boolean.getBoolean("Loki.chat_restrictions");
+     public static boolean disable_factory = Boolean.getBoolean("Loki.disable_factory");
+     public static final boolean disable_profile_lookup = Boolean.getBoolean("Loki.disable_profile_lookup");
+@@ -25,7 +26,10 @@ public class Loki {
+         if (auto_update && LokiUpdater.updateAndSwap(agentArgs, inst)) return;
  
-     public static void premain(String agentArgs, Instrumentation inst) {
-         log.info("Hello Loki " + Loki.class.getPackage().getImplementationVersion() + " World!");
+         log.info("Hello Loki " + LokiUtil.getAgentVersion() + " World!");
 +        if (android) log.info("[android] Loki.android=true: Android compat mode enabled");
 +        log.debug("[TRACE] premain: calling earlyInit");
          LokiUtil.earlyInit(agentArgs, inst);
 +        log.debug("[TRACE] premain: earlyInit returned");
  
          // Kill Loki alternatives so that Loki won't break
-+        log.debug("[TRACE] premain: registering LokiAlternativesTransformer (addRetransformTransformer)");
          LokiUtil.addRetransformTransformer(new LokiAlternativesTransformer(), inst);
-+        log.debug("[TRACE] premain: LokiAlternativesTransformer registered, calling retransformClasses for authlib-injector");
-         LokiUtil.retransformClass("moe.yushi.authlibinjector.Premain", inst);
-         LokiUtil.retransformClass("moe.yushi.authlibinjector.javaagent.AuthlibInjectorPremain", inst);
-         LokiUtil.retransformClass("org.to2mbn.authlibinjector.javaagent.AuthlibInjectorPremain", inst);
-         LokiUtil.retransformClass("moe.yushi.authlibinjector.transform.ClassTransformer", inst);
-         LokiUtil.retransformClass("org.to2mbn.authlibinjector.transform.ClassTransformer", inst);
-+        log.debug("[TRACE] premain: authlib-injector retransforms done");
- 
-         // Authentication & skins/capes
-+        log.debug("[TRACE] premain: calling RequestInterceptor.setURLFactory");
-         RequestInterceptor.setURLFactory();
-+        log.debug("[TRACE] premain: setURLFactory done, registering YggdrasilURLTransformer");
-         inst.addTransformer(new YggdrasilURLTransformer()); // Transform Yggdrasil URL strings
-+        log.debug("[TRACE] premain: YggdrasilURLTransformer registered");
-         inst.addTransformer(new AppletParameterTransformer()); // Fetch mppass for classic multiplayer
- 
-         // Textures
-@@ -76,18 +86,31 @@ public class Loki {
-         inst.addTransformer(new MCAuthlibGameProfileTransformer()); // Primarily for MojangFix
-         inst.addTransformer(new ReIndevGetSkinTransformer()); // Fix a bug in ReIndev's ThreadGetSkin
-         inst.addTransformer(new MCOSEMultiplayerTransformer()); // Propagate Loki into MCOSE server subprocess
-+        log.debug("[TRACE] premain: registering SetURLFactoryTransformer (addRetransformTransformer)");
-         LokiUtil.addRetransformTransformer(new SetURLFactoryTransformer(), inst); // Fix 1.13-1.16 Forge, LegacyFix agent
-+        log.debug("[TRACE] premain: SetURLFactoryTransformer registered, retransforming LegacyFixLauncher");
-         LokiUtil.retransformClass("uk.betacraft.legacyfix.LegacyFixLauncher", inst);
-+        log.debug("[TRACE] premain: LegacyFixLauncher retransform done");
-         inst.addTransformer(new TitleScreenTransformer()); // Server brand on title screen for 26.1+
- 
-         // Intercept OptiFine capes to prevent collisions, for whatever reason it isn't caught by Loki's URL factory
-         inst.addTransformer(new OptiFineCapeTransformer());
- 
-         // Block some DNS lookups
-+        log.debug("[TRACE] premain: registering InetAddressTransformer (addRetransformTransformer)");
-         LokiUtil.addRetransformTransformer(new InetAddressTransformer(), inst);
-+        log.debug("[TRACE] premain: InetAddressTransformer registered, retransforming java.net.InetAddress");
-         LokiUtil.retransformClass("java.net.InetAddress", inst);
-+        log.debug("[TRACE] premain: InetAddress retransform done");
+@@ -92,5 +96,12 @@ public class Loki {
  
          // Apply 1.21.9+ fixes
-         LokiUtil.apply1219Fixes();
+         LokiUtil.apply1_21_9Fixes();
 +        log.debug("[TRACE] premain: all done, premain returning");
 +
 +        if (android) {
@@ -87,18 +46,10 @@ index ffc0c25..172e062 100644
      }
  }
 diff --git a/src/main/java/org/unmojang/loki/LokiUtil.java b/src/main/java/org/unmojang/loki/LokiUtil.java
-index fcbe4cc..ec87a08 100644
+index b9151b78887769fd79b28b12cbd58535c7079460..5e5808153f74337291b9e97dcff377d613acbc9f 100644
 --- a/src/main/java/org/unmojang/loki/LokiUtil.java
 +++ b/src/main/java/org/unmojang/loki/LokiUtil.java
-@@ -401,6 +401,7 @@ public class LokiUtil {
- 
-     private static void appendHooksToClasspath(Instrumentation inst) {
-         try {
-+            Loki.log.debug("[TRACE] appendHooksToClasspath: starting");
-             File agentJar = new File(LokiUtil.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-             if (!agentJar.exists()) throw new RuntimeException("Agent JAR not found");
- 
-@@ -434,12 +435,22 @@ public class LokiUtil {
+@@ -544,12 +544,22 @@ public class LokiUtil {
  
              // appending to bootstrap class loader seems to only be necessary on Java 9+ and causes IllegalAccessErrors
              // on Java 8 and below.
@@ -125,27 +76,27 @@ index fcbe4cc..ec87a08 100644
              hookFutureClassLoaders(inst, tmpJar);
              Loki.log.debug("Appended hooks to classpath");
          } catch (Exception e) {
-@@ -474,6 +485,7 @@ public class LokiUtil {
+@@ -584,6 +594,7 @@ public class LokiUtil {
      }
  
      public static void earlyInit(String agentArgs, Instrumentation inst) {
 +        Loki.log.debug("[TRACE] earlyInit: checking isRetransformSupported");
+         INST = inst;
          if (!isRetransformSupported(inst)) {
              if (JAVA_MAJOR > 5) { // Causes more problems on Java 9+, and we shouldn't encounter this anyway
-                 Loki.log.error("RETRANSFORMATION IS NOT SUPPORTED?! EXITING!");
-@@ -489,8 +501,11 @@ public class LokiUtil {
-             // fallback to fix Fabric
+@@ -601,7 +612,11 @@ public class LokiUtil {
              System.setProperty("fabric.debug.disableClassPathIsolation", "true");
          }
-+        Loki.log.debug("[TRACE] earlyInit: isRetransformSupported check done");
  
++        Loki.log.debug("[TRACE] earlyInit: isRetransformSupported check done");
++
 +        Loki.log.debug("[TRACE] earlyInit: calling initManifestAttributes");
          initManifestAttributes();
 +        Loki.log.debug("[TRACE] earlyInit: initManifestAttributes done");
  
          String[] proxyProps = {"http.proxyHost", "http.proxyPort", "https.proxyHost", "https.proxyPort"};
          for (String prop : proxyProps) {
-@@ -531,8 +546,11 @@ public class LokiUtil {
+@@ -644,8 +659,11 @@ public class LokiUtil {
          }
  
          // Pin the hook classes to this classloader before appendHooksToClasspath
@@ -157,6 +108,3 @@ index fcbe4cc..ec87a08 100644
      }
  
      private static int getJavaVersion() {
--- 
-2.54.0
-

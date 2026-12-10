@@ -1,10 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lzc256 <lzc256@users.noreply.github.com>
+Date: Wed, 10 Dec 2026 11:00:00 +0800
+Subject: [PATCH] Extract native stub libraries for WebRTC on Android
+
+Minecraft 26.2+ P2P needs pulse/udev/X11/dbus/... shared objects that Android
+does not ship; extract per-library stubs into loki_jna_stubs and load them so
+dlopen can resolve DT_NEEDED. Requires the android patch.
+---
 diff --git a/src/main/java/org/unmojang/loki/Loki.java b/src/main/java/org/unmojang/loki/Loki.java
-index 172e062..61c0a82 100644
+index 26e3f862a4c9bc70acfd3f87ee2744f3a5d0f100..f9907438f84f49014199a1c4f3f24dc20a4e4d9d 100644
 --- a/src/main/java/org/unmojang/loki/Loki.java
 +++ b/src/main/java/org/unmojang/loki/Loki.java
-@@ -23,6 +23,14 @@ public class Loki {
-     public static void premain(String agentArgs, Instrumentation inst) {
-         log.info("Hello Loki " + Loki.class.getPackage().getImplementationVersion() + " World!");
+@@ -27,6 +27,14 @@ public class Loki {
+ 
+         log.info("Hello Loki " + LokiUtil.getAgentVersion() + " World!");
          if (android) log.info("[android] Loki.android=true: Android compat mode enabled");
 +
 +        // Extract and load native stubs for WebRTC on Android
@@ -18,10 +27,10 @@ index 172e062..61c0a82 100644
          LokiUtil.earlyInit(agentArgs, inst);
          log.debug("[TRACE] premain: earlyInit returned");
 diff --git a/src/main/java/org/unmojang/loki/LokiUtil.java b/src/main/java/org/unmojang/loki/LokiUtil.java
-index ec87a08..e4dc784 100644
+index 5e5808153f74337291b9e97dcff377d613acbc9f..3db9836d8b00eb4e8b99707484278e3234290464 100644
 --- a/src/main/java/org/unmojang/loki/LokiUtil.java
 +++ b/src/main/java/org/unmojang/loki/LokiUtil.java
-@@ -600,4 +600,108 @@ public class LokiUtil {
+@@ -713,4 +713,108 @@ public class LokiUtil {
      public static String getFqmn(String className, String name, String desc) {
          return className.replace('/', '.') + "::" + name + desc;
      }
