@@ -43,24 +43,30 @@ git -C project-src diff
 
 | Workflow | 上游仓库 | 产物 |
 |----------|----------|------|
-| `zeroclaw-docker.yml` | `zeroclaw-labs/zeroclaw` | Docker 镜像 |
-| `stealthpanda-build.yml` | `we-be/stealthpanda` | 二进制 |
-| `netbird-build.yml` | `netbirdio/netbird` | `netbird-anet-linux-arm64` |
-| `firefly-docker.yml` | `firefly-iii/firefly-iii` | Docker 镜像 |
+| `alpine-build.yml` | `alpinelinux/` 镜像 | Docker 镜像 |
+| `cmd2api-build.yml` | `caidaoli/cmd2api` | Docker 镜像 |
+| `drasl-build.yml` | `theresaanna/drasl` | 二进制 |
 | `dujiao-next-build.yml` | `dujiao-next/dujiao-next` | Docker 镜像（`dujiao-next` / `dujiao-next-<short>`） |
-| `other-build.yml` | 模板 | — |
-
-### zeroclaw 构建参数
-
-- Rust: `1.93.0`
-- Features: `channel-matrix,channel-lark,whatsapp-web`
-- Target: `x86_64-unknown-linux-gnu`
-- Docker: `ghcr.io/<repo>:zeroclaw-<tag>-debian`
+| `fcitx5-android-build.yml` | `fcitx5-android/fcitx5-android` | APK |
+| `firefly-docker.yml` | `firefly-iii/firefly-iii` | Docker 镜像 |
+| `fjordlauncher-build.yml` | `unmojang/FjordLauncher` | 发布（Linux/Windows/macOS） |
+| `hermes-build.yml` | `NousResearch/hermes-agent` | Docker 镜像 |
+| `inventree-build.yml` | `inventree/InvenTree` | Docker 镜像 |
+| `inventree-app-build.yml` | `inventree/InvenTree-app` | APK |
+| `loki-build.yml` | `unmojang/Loki` | Agent jar |
+| `netbird-build.yml` | `netbirdio/netbird` | `netbird-anet-linux-arm64` |
+| `new-api-build.yml` | `QuantumNous/new-api` | Docker 镜像 |
+| `open-notebook-build.yml` | `lfnovo/open-notebook` | Docker 镜像 |
+| `stealthpanda-build.yml` | `we-be/stealthpanda` | 二进制（x86_64 / arm64） |
+| `yarr-build.yml` | `thesybyll/yarr` | 二进制 |
+| `cleanup-images.yml` | — | 清理未打标签的镜像 |
 
 ### stealthpanda 构建参数
 
 - Zig: `0.15.2`
 - 产物: `zig-out/bin/lightpanda`
+- arm64 在 `ubuntu-22.04-arm` 上原生构建（`-Dcpu=generic`），交叉编译 C 依赖会在 glibc 头文件上失败
+- V8 用上游 `zig-v8-fork` 预编译包，版本从上游 `.github/actions/install/action.yml` 读取；从源码构建 V8 需要 Chromium 的 clang runtime，runner 上没有
 
 ### netbird 构建参数
 

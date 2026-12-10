@@ -1,125 +1,77 @@
 # Multi-Project Patch Framework
 
-使用 git format-patch 对多个项目进行 patch 和构建的框架。
+对上游项目打补丁并构建的框架。仓库里没有业务代码，只有补丁脚本和 CI 配置。
 
 ## 目录结构
 
 ```
 .
 ├── scripts/
-│   └── common.sh              # 公共 patch 逻辑 (git am --3way)
-├── zeroclaw/                   # zeroclaw 项目
-│   └── patches/
-│       ├── 01-disable-high-entropy-redaction/
-│       │   └── 0001-*.patch
-│       ├── 02-matrix-partial-draft-thinking/
-│       │   └── 0001-*.patch
-│       └── 03-matrix-partial-finalize/
-│           └── 0001-*.patch
-├── netbird/                    # netbird 项目
-│   └── patches/
-│       └── 01-android-anet/
-│           └── 0001-*.patch
-├── .github/workflows/
-│   ├── zeroclaw-docker.yml    # zeroclaw: Docker 构建
-│   └── netbird-build.yml      # netbird: 二进制构建
+│   └── common.sh              # apply_patch / apply_all_patches
+├── <project>/patches/         # 每个项目的补丁，文件名排序即应用顺序
+│   ├── 001-fetch-deps.sh      #   .sh 直接执行，$1 是目标目录
+│   └── 002-some-change.patch  #   .patch 走 git apply --3way
+├── .github/workflows/         # 一个项目一个 workflow
+├── AGENTS.md                  # 各项目的构建参数
 └── README.md
 ```
 
-## Patch 格式
+## Patch 的两种形式
 
-Patch 文件使用标准 git format-patch 格式，放在 `{project}/patches/{patch-name}/` 目录中。
+| 形式 | 执行方式 | 用途 |
+|------|----------|------|
+| `.patch` | `git apply --3way` | 对上游文件的改动 |
+| `.sh` | 直接执行，`$1` 为目标目录 | 构建时拉取依赖、生成文件、改写不需要静态 patch 的上游源码（如 `new-api/patches/privacy-masking/001-fetch-magpie.sh`）|
 
-### 生成新的 patch ���件
+同一个目录内按文件名排序依次执行，所以 `001-` 可以先取依赖、`002-` 再打补丁。任何一个 entry 失败，`apply_patch` 立即返回非 0 —— 不要依赖 `set -e`，它在 `&&` 列表里不生效。
 
-1. 克隆上游仓库并创建分支:
+## 生成新的 patch
+
+1. 克隆上游，改代码：
    ```bash
-   git clone https://github.com/zeroclaw-labs/zeroclaw.git zeroclaw-src
-   cd zeroclaw-src
-   git checkout -b my-patch
+   git clone https://github.com/<upstream>/<repo>.git <project>-src
+   cd <project>-src && git checkout -b my-patch
    ```
-
-2. 手动修改代码
-
-3. 生成 patch 文件:
+2. 用 `--full-index` 生成，浅克隆的 CI 才能 3-way 合并：
    ```bash
-   git format-patch <base-commit>..HEAD -o /path/to/project/patches/01-my-patch/
+   git diff --full-index > /path/to/project/patches/01-my-patch/001-my-change.patch
    ```
-
-4. patch 目录名前缀 (`01-`, `02-`) 控制应用顺序
-
-### 添加新项目
-
-1. 创建项目目录和 patches 子目录：
+3. 本地验证：
    ```bash
-   mkdir -p new-project/patches
+   source scripts/common.sh
+   apply_patch 01-my-patch <project>-src
+   git -C <project>-src diff
    ```
-
-2. 在 `patches/` 添加 patch 目录（包含 .patch 文件）
-
-3. 创建对应的 workflow 文件
 
 ## 已有项目
 
-### zeroclaw
+| 项目 | 补丁 | Workflow |
+|------|------|----------|
+| `drasl` | `01-merge-pr-278` | `drasl-build.yml` |
+| `dujiao-next` | `loop-card-secret`、`remove-ads` | `dujiao-next-build.yml` |
+| `fcitx5-android` | `01-trigger-rime-sync`、`02-plugin-sync-module`、`03-rename-package` | `fcitx5-android-build.yml` |
+| `fjordlauncher` | `01-remove-msa-requirement` | `fjordlauncher-build.yml` |
+| `hermes` | `dockerfile-patch`、`matrix-location`、`uid-remap`、`webhook-v1` | `hermes-build.yml` |
+| `inventree` | `01-slim-packages` … `04-fix-frontend-path` | `inventree-build.yml` |
+| `inventree-app` | `debug-signing` | `inventree-app-build.yml` |
+| `loki` | `android`、`stubs` | `loki-build.yml` |
+| `netbird` | `01-android-anet` | `netbird-build.yml` |
+| `new-api` | `balance-script`、`billing-header-filter`、`build-version`、`classic-build`、`oauth-step-up`、`privacy-masking`（含 `009`/`010`）、`secondary-domain`、`self-use-default-price` | `new-api-build.yml` |
+| `open-notebook` | `01-runtime-slim-copy` … `05-surrealdb-log-level` | `open-notebook-build.yml` |
+| `yarr` | `crawler_filter`、`increase_fever_limit`、`reduce_retention` | `yarr-build.yml` |
 
-| Patch | 描述 |
-|-------|------|
-| `01-disable-high-entropy-redaction` | 禁用 LeakDetector 高熵 token 审查 |
-| `02-matrix-partial-draft-thinking` | Matrix Partial 初始 draft 占位符 |
-| `03-matrix-partial-finalize` | Matrix Partial finalize_draft 优化 |
-
-### netbird
-
-| Patch | 描述 |
-|-------|------|
-| `01-android-anet` | Android 网络接口访问修复 |
-
-## 使用方法
-
-### 本地测试 patch
-
-```bash
-source scripts/common.sh
-apply_patch <patch_name> <target_dir>
-
-# 示例
-git clone https://github.com/zeroclaw-labs/zeroclaw.git zeroclaw-src
-apply_patch 01-disable-high-entropy-redaction zeroclaw-src
-git diff zeroclaw-src
-```
-
-### GitHub Actions
-
-1. 推送到 GitHub
-2. 进入 Actions 页面
-3. 选择对应项目的 workflow
-4. 填入参数并运行
+`alpine`、`cmd2api`、`firefly`、`stealthpanda` 没有补丁目录，workflow 直接构建上游仓库；见 `AGENTS.md` 的 workflow 一览。
 
 ## 公共函数
 
-### apply_patch
-
 ```bash
 source scripts/common.sh
-apply_patch <patch_name> <target_dir>
+apply_patch <patch_name> <target_dir>          # 单个补丁目录
+apply_all_patches <project_name> <target_dir>  # 项目的全部补丁，按目录名排序
 ```
 
-| 参数 | 说明 |
-|------|------|
-| `patch_name` | patches 目录下的 patch 目录名（如 `01-disable-high-entropy-redaction`）|
-| `target_dir` | 目标项目目录（必须是 git 仓库）|
+`apply_patch` 会搜索所有 `{project}/patches/` 找名字匹配的目录，所以不需要写项目名。
 
-自动搜索所有 `{project}/patches/` 目录查找 patch 目录。
+## GitHub Actions
 
-### 3-way Merge
-
-使用 `git am --3way` 进行 3-way merge，能够：
-- 自动处理上游的空白变化和行偏移
-- 失败时提供清晰的冲突标记
-- 通过 `git am --abort` 原子回滚
-
-- `fcitx5-android/` — fcitx5-android（Android 输入法框架）
-  - patches: `01-trigger-rime-sync`（AIDL 暴露 triggerRimeSync）、`02-plugin-sync-module`（fcitx5-sync 同步插件模块）
-  - workflow: `.github/workflows/fcitx5-android-build.yml`
-  - secrets: `SIGN_KEY_BASE64` / `FCITX5_ANDROID_KEYSTORE_PASSWORD` / `FCITX5_ANDROID_KEY_ALIAS`
+推送后进入 Actions 页面选择对应 workflow 运行；多数 workflow 也支持定时检查上游新版本后自动构建。产物推送到 `ghcr.io/<repo>` 或上传为 artifact / release。
