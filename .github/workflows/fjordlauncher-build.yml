@@ -93,7 +93,7 @@ jobs:
       matrix:
         include:
           # macOS arm64 (test phase: enabled)
-          - os: macos-14
+          - os: macos-15
             artifact-name: macOS-arm64
             cmake-preset: macos
             qt-version: 6.9.3
