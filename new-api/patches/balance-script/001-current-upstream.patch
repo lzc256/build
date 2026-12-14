@@ -107,10 +107,10 @@ index 1d5557acc..44b05212e 100644
  	result, err := withBalanceTimeout(func() (channelBalanceResult, error) {
 diff --git a/controller/channel_balance_script.go b/controller/channel_balance_script.go
 new file mode 100644
-index 000000000..8043c4321
+index 000000000..f6c3ee129
 --- /dev/null
 +++ b/controller/channel_balance_script.go
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,499 @@
 +package controller
 +
 +import (
@@ -133,51 +133,35 @@ index 000000000..8043c4321
 +)
 +
 +const (
-+	balanceScriptTimeout      = 30 * time.Second   // wall clock cap for a whole script run
-+	balanceScriptFetchTimeout = 10 * time.Second   // per-request cap inside fetch()
-+	balanceScriptMaxMessage   = 72 * 1024          // 72KB cap on collected debug output (extra room for state JSON)
-+	balanceScriptMaxStateLen  = 65536              // 64KB max state size
-+	balanceScriptMaxSourceLen = 65536              // 64KB max script size
-+	balanceScriptMaxBalance   = 1e12               // bounds balance.set() so a bad value cannot break JSON encoding
-+	balanceScriptMaxBodyLen   = 1024 * 1024        // 1MB cap on a single fetch() response body
-+	balanceScriptMaxFetches   = 16                 // max fetch() calls per run
-+	balanceScriptMaxRedirects = 3                  // max HTTP redirects followed by fetch()
-+	balanceScriptStateUnwrap  = 8                  // max JSON string unwrapping steps for legacy state
-+	balanceScriptMaxHeap      = 128 << 20          // retained memory one run may use; the engine stops it when it passes
-+	balanceScriptScriptName   = "<balance_script>" //
++	balanceScriptTimeout      = 30 * time.Second // wall clock cap for a whole run
++	balanceScriptFetchTimeout = 10 * time.Second // per-request cap inside fetch()
++	balanceScriptMaxMessage   = 72 * 1024        // collected debug output
++	balanceScriptMaxStateLen  = 65536            // saved state
++	balanceScriptMaxSourceLen = 65536            // script text
++	balanceScriptMaxBalance   = 1e12             // keeps a stored balance JSON-safe
++	balanceScriptMaxBodyLen   = 1024 * 1024      // one fetch() response body
++	balanceScriptMaxFetches   = 16               // fetch() calls per run
++	balanceScriptMaxRedirects = 3                // redirects followed by fetch()
++	balanceScriptStateUnwrap  = 8                // legacy double-encoded state steps
++	balanceScriptMaxHeap      = 128 << 20        // retained memory one run may use
++	balanceScriptScriptName   = "<balance_script>"
 +)
 +
-+// updateChannelBalanceScript executes a user-defined JavaScript script to fetch channel balance.
++// updateChannelBalanceScript runs a user-defined JavaScript script that fetches
++// the balance of a channel. The script sees one global, `newapi`:
 +//
-+// The script talks to the host through the single global object `newapi`:
++//	newapi.environ.CHANNEL_BASE_URL / CHANNEL_KEY / CHANNEL_TYPE / CHANNEL_ID / CHANNEL_IS_MULTI_KEY
++//	newapi.fetch({url, method?, headers?, body?}) -> {status, headers, body} (http/https only)
++//	newapi.state.get() / getRaw() / save(value) / saveRaw(string)
++//	newapi.debug.log(...)  collected as the status message
++//	newapi.balance.set(n)  required
 +//
-+//	newapi.environ.CHANNEL_BASE_URL   // channel base URL
-+//	newapi.environ.CHANNEL_KEY        // API key (multi-key channels: all keys joined with ",")
-+//	newapi.environ.CHANNEL_TYPE       // channel type integer, as string
-+//	newapi.environ.CHANNEL_ID         // channel id, as string
-+//	newapi.environ.CHANNEL_IS_MULTI_KEY // "1" for multi-key channels, "0" otherwise
-+//
-+//	newapi.fetch({url, method?, headers?, body?}) // -> {status, headers, body}; http(s) only
-+//
-+// A fetch whose target is the channel base URL origin (scheme://host:port) is exempt
-+// from the SSRF port/address policy, exactly like the relay client; any other target
-+// keeps the project-wide SSRF checks.
-+//
-+//	newapi.state.get()      // previous state, parsed ( {} on first run )
-+//	newapi.state.getRaw()   // previous state, raw string
-+//	newapi.state.save(obj)  // persist any JSON-serializable value ( <= 64KB )
-+//	newapi.state.saveRaw(s) // persist a raw string
-+//	newapi.debug.log(...)   // collect a debug/message line ( <= 72KB total )
-+//	newapi.balance.set(n)   // required: the balance to store
-+//
-+// print(), require(), file system, processes and raw sockets are not available.
-+//
-+// Limits are enforced at the entry points rather than through a process sandbox:
-+// script size, one response body, fetch count, collected messages and state size
-+// are all capped, the whole run is interrupted after the wall clock timeout, and
-+// the engine stops a script that keeps more than balanceScriptMaxHeap in memory.
++// There is no file, process or socket access: fetch() is the only way out. A
++// fetch at the channel base URL origin is exempt from the SSRF port/address
++// policy, exactly like the relay client; every other target keeps the
++// project-wide checks.
 +func updateChannelBalanceScript(channel *model.Channel, script string) (float64, string, error) {
-+	// Acquire per-channel lock to serialize state read/write
++	// Serialize state read/write with polling for the same channel.
 +	lock := model.GetChannelPollingLock(channel.Id)
 +	lock.Lock()
 +	defer lock.Unlock()
@@ -185,7 +169,6 @@ index 000000000..8043c4321
 +	if len(script) > balanceScriptMaxSourceLen {
 +		return 0, "", fmt.Errorf("balance script exceeds %d bytes", balanceScriptMaxSourceLen)
 +	}
-+
 +	program, err := moejs.CompileScript(balanceScriptScriptName, script)
 +	if err != nil {
 +		return 0, "", fmt.Errorf("balance script error: %s", err)
@@ -193,12 +176,11 @@ index 000000000..8043c4321
 +
 +	ctx, cancel := context.WithTimeout(context.Background(), balanceScriptTimeout)
 +	defer cancel()
-+
 +	runtime := newBalanceScriptRuntime(ctx, channel)
 +
-+	// Interrupt is checked by the VM every few instructions; it is the only way to
-+	// stop a runaway script now that no separate process is involved. An interrupted
-+	// runtime cannot be reused, which is fine here: every run builds a fresh one.
++	// The VM polls Interrupt every few instructions; it is the only way to stop a
++	// runaway script. An interrupted runtime cannot be reused, but each run builds
++	// a fresh one.
 +	timer := time.AfterFunc(balanceScriptTimeout, func() {
 +		runtime.vm.Interrupt("balance script timed out after " + balanceScriptTimeout.String())
 +	})
@@ -207,12 +189,11 @@ index 000000000..8043c4321
 +	if err := runtime.run(program); err != nil {
 +		return 0, "", err
 +	}
-+
 +	if !runtime.hasBalance {
 +		return 0, "", fmt.Errorf("balance script error: newapi.balance.set() was never called")
 +	}
 +
-+	// Atomic update: write state first, then balance
++	// Atomic update: state first, then balance.
 +	if runtime.hasState {
 +		if err := channel.UpdateBalanceScriptState(runtime.state); err != nil {
 +			return 0, "", fmt.Errorf("failed to save balance script state: %w", err)
@@ -220,11 +201,10 @@ index 000000000..8043c4321
 +	}
 +	channel.UpdateBalance(runtime.balance)
 +
-+	return runtime.balance, runtime.message(), nil
++	return runtime.balance, strings.Join(runtime.lines, "\n"), nil
 +}
 +
-+// balanceScriptRuntime is the host side of a single script run: it owns the
-+// moejs runtime and collects everything the script reports back.
++// balanceScriptRuntime is the host side of one run.
 +type balanceScriptRuntime struct {
 +	vm      *moejs.Runtime
 +	ctx     context.Context
@@ -241,7 +221,6 @@ index 000000000..8043c4321
 +	truncated  bool
 +
 +	initErr error
-+
 +	fetches int
 +}
 +
@@ -254,22 +233,17 @@ index 000000000..8043c4321
 +	}
 +
 +	rt := &balanceScriptRuntime{
-+		// MutableIntrinsics keeps the builtins patchable, as they were on the
-+		// goja runtime this replaced: each run builds its own runtime and
-+		// discards it, so a script that patches a prototype touches nothing
-+		// else. MemoryLimit is what goja lacked: the engine measures what the
-+		// run still keeps and stops a script that passes the budget, so the
-+		// heap watchdog and the prototype hardening prelude are gone.
-+		vm: moejs.NewRuntime(moejs.Options{
-+			MemoryLimit:       balanceScriptMaxHeap,
-+			MutableIntrinsics: true,
-+		}),
++		// Each run gets its own runtime, so a script that patches a builtin touches
++		// nothing else. MemoryLimit is what the previous engine lacked: the run is
++		// stopped once it keeps more than the budget, so no heap watchdog or
++		// prototype hardening prelude is needed.
++		vm:      moejs.NewRuntime(moejs.Options{MemoryLimit: balanceScriptMaxHeap, MutableIntrinsics: true}),
 +		ctx:     ctx,
 +		channel: channel,
 +	}
 +
-+	// One map installs the whole API: moejs converts Go maps lazily, one member
-+	// at a time, and a NativeFunc member becomes the JavaScript function.
++	// moejs converts maps lazily, one member at a time; a NativeFunc member
++	// becomes the JavaScript function.
 +	if err := rt.vm.SetGlobal("newapi", map[string]any{
 +		"environ": map[string]string{
 +			"CHANNEL_BASE_URL":     channel.GetBaseURL(),
@@ -284,13 +258,9 @@ index 000000000..8043c4321
 +			"save":    moejs.NativeFunc(rt.stateSave),
 +			"saveRaw": moejs.NativeFunc(rt.stateSaveRaw),
 +		},
-+		"balance": map[string]any{
-+			"set": moejs.NativeFunc(rt.balanceSet),
-+		},
-+		"debug": map[string]any{
-+			"log": moejs.NativeFunc(rt.debugLog),
-+		},
-+		"fetch": moejs.NativeFunc(rt.fetch),
++		"balance": map[string]any{"set": moejs.NativeFunc(rt.balanceSet)},
++		"debug":   map[string]any{"log": moejs.NativeFunc(rt.debugLog)},
++		"fetch":   moejs.NativeFunc(rt.fetch),
 +	}); err != nil {
 +		rt.initErr = fmt.Errorf("failed to prepare the balance script runtime: %w", err)
 +	}
@@ -298,11 +268,10 @@ index 000000000..8043c4321
 +	return rt
 +}
 +
-+// run executes the compiled program and converts a host failure into a plain error.
++// run executes the compiled program and turns any host failure into a plain error.
 +func (rt *balanceScriptRuntime) run(program *moejs.Script) (err error) {
++	// A panic escaping a host callback would take the whole server down.
 +	defer func() {
-+		// moejs turns a returned Go error into a JavaScript throw, but a panic
-+		// escaping a host callback would take the whole server down.
 +		if recovered := recover(); recovered != nil {
 +			err = fmt.Errorf("balance script panic: %v", recovered)
 +		}
@@ -311,15 +280,13 @@ index 000000000..8043c4321
 +	if rt.initErr != nil {
 +		return rt.initErr
 +	}
-+
 +	if _, err = rt.vm.RunScript(program); err == nil {
 +		return nil
 +	}
 +
 +	var interrupted *moejs.InterruptedError
 +	if errors.As(err, &interrupted) {
-+		// A memory-limit hit arrives as an interrupt whose value is the
-+		// engine's *MemoryLimitError, which unwraps to moejs.ErrMemoryLimit.
++		// A memory-limit hit arrives as an interrupt carrying *MemoryLimitError.
 +		var limit *moejs.MemoryLimitError
 +		if errors.As(err, &limit) {
 +			return fmt.Errorf("balance script error: balance script kept more than %d MB in memory", balanceScriptMaxHeap>>20)
@@ -329,8 +296,8 @@ index 000000000..8043c4321
 +
 +	var exception *moejs.Exception
 +	if errors.As(err, &exception) {
-+		// StackTrace renders "Name: message" plus the position it was thrown
-+		// at. A thrown primitive has no stack, so its own rendering is used.
++		// StackTrace renders "Name: message" with the throw position; a thrown
++		// primitive has no stack, so its own rendering is used.
 +		reason := rt.vm.StackTrace(exception)
 +		if reason == "" {
 +			reason = exception.Error()
@@ -341,27 +308,21 @@ index 000000000..8043c4321
 +	return fmt.Errorf("balance script error: %w", err)
 +}
 +
-+func (rt *balanceScriptRuntime) message() string {
-+	return strings.Join(rt.lines, "\n")
-+}
-+
 +func (rt *balanceScriptRuntime) balanceSet(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 +	value := moejs.Arg(args, 0)
 +	if value.IsNullish() {
 +		return moejs.Undefined(), realm.TypeError("newapi.balance.set() requires a number")
 +	}
-+	// ToNumber, not AsNumber: a script may pass the amount as a string, and
-+	// that must keep working.
++	// ToNumber, not AsNumber: a script may pass the amount as a string.
 +	amount, err := realm.ToNumber(value)
 +	if err != nil {
 +		return moejs.Undefined(), err
 +	}
++	// JSON cannot carry Infinity, so a non-finite balance would make every later
++	// JSON response fail to encode.
 +	if math.IsNaN(amount) {
 +		return moejs.Undefined(), realm.TypeError("newapi.balance.set() requires a number")
 +	}
-+	// The previous runtime passed the balance through JSON, which cannot carry
-+	// Infinity, so an out-of-range value failed there. Keep that guarantee: a
-+	// stored non-finite balance makes every later JSON response fail to encode.
 +	if math.IsInf(amount, 0) || amount > balanceScriptMaxBalance || amount < -balanceScriptMaxBalance {
 +		return moejs.Undefined(), realm.TypeError("newapi.balance.set() requires a finite balance")
 +	}
@@ -373,12 +334,10 @@ index 000000000..8043c4321
 +func (rt *balanceScriptRuntime) debugLog(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 +	parts := make([]string, 0, len(args))
 +	for _, argument := range args {
-+		// String(v) is what a script saw before: an array joins its items, an
-+		// object shows "[object Object]" and a Date shows its local form.
++		// String(v): an array joins its items, an object shows "[object Object]".
 +		text, err := realm.ToString(argument)
 +		if err != nil {
-+			// Its own toString threw. Render it without running user code
-+			// instead of failing the debug line.
++			// Its own toString threw; render it without running user code.
 +			parts = append(parts, realm.DisplayString(argument))
 +			continue
 +		}
@@ -400,16 +359,12 @@ index 000000000..8043c4321
 +}
 +
 +func (rt *balanceScriptRuntime) stateGet(realm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-+	// Tolerate corrupt or double-encoded state by unwrapping JSON strings until a
-+	// dict/list is obtained, falling back to an empty object.
++	// Corrupt or double-encoded state degrades to an empty object.
 +	raw := rt.channel.BalanceScriptState
 +	var decoded any
-+	for step := 0; step < balanceScriptStateUnwrap; step++ {
-+		if raw == "" {
-+			return rt.emptyObject(realm)
-+		}
++	for step := 0; step < balanceScriptStateUnwrap && raw != ""; step++ {
 +		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
-+			return rt.emptyObject(realm)
++			break
 +		}
 +		switch value := decoded.(type) {
 +		case map[string]any, []any:
@@ -417,25 +372,16 @@ index 000000000..8043c4321
 +		case string:
 +			raw = value
 +		default:
-+			return rt.emptyObject(realm)
++			return rt.vm.FromGo(map[string]any{})
 +		}
 +	}
-+	return rt.emptyObject(realm)
-+}
-+
-+func (rt *balanceScriptRuntime) emptyObject(realm *moejs.Realm) (moejs.Value, error) {
-+	object, err := rt.vm.FromGo(map[string]any{})
-+	if err != nil {
-+		return moejs.Undefined(), realm.TypeError("newapi.state.get() could not build an empty state: %s", err)
-+	}
-+	return object, nil
++	return rt.vm.FromGo(map[string]any{})
 +}
 +
 +func (rt *balanceScriptRuntime) stateSave(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-+	// ToGo then json.Marshal, exactly what Export()+json.Marshal did: a Date
-+	// stays RFC 3339 in the host's zone, an undefined member stays null and the
-+	// members stay sorted, so state written by an existing script reads back
-+	// byte for byte the same.
++	// ToGo then json.Marshal reproduces what the previous engine wrote: a Date
++	// stays RFC 3339, an undefined member stays null and members stay sorted, so
++	// state saved by an existing script reads back byte for byte the same.
 +	exported, err := rt.vm.ToGo(moejs.Arg(args, 0))
 +	if err == nil {
 +		var encoded []byte
@@ -480,7 +426,6 @@ index 000000000..8043c4321
 +	if err != nil {
 +		return moejs.Undefined(), realm.TypeError("newapi.fetch(): %s", err)
 +	}
-+
 +	if rt.fetches >= balanceScriptMaxFetches {
 +		return moejs.Undefined(), realm.TypeError("newapi.fetch() called more than %d times", balanceScriptMaxFetches)
 +	}
@@ -490,7 +435,6 @@ index 000000000..8043c4321
 +	if err != nil {
 +		return moejs.Undefined(), realm.TypeError("newapi.fetch(): %s", err)
 +	}
-+
 +	return rt.vm.FromGo(map[string]any{
 +		"status":  status,
 +		"headers": headers,
@@ -503,40 +447,35 @@ index 000000000..8043c4321
 +
 +	if value.IsString() {
 +		options.url = value.AsString().GoString()
-+		return requireFetchURL(options)
-+	}
-+
-+	exported, err := rt.vm.ToGo(value)
-+	if err != nil {
-+		return nil, fmt.Errorf("options must be an object or a URL string")
-+	}
-+	object, ok := exported.(map[string]any)
-+	if !ok {
-+		return nil, fmt.Errorf("options must be an object or a URL string")
-+	}
-+	if raw, present := object["url"]; present {
-+		options.url = toString(raw)
-+	}
-+	if raw, present := object["method"]; present {
-+		options.method = strings.ToUpper(toString(raw))
-+	}
-+	if raw, present := object["body"]; present {
-+		options.body = toString(raw)
-+	}
-+	if raw, present := object["headers"]; present {
-+		headers, ok := raw.(map[string]any)
++	} else {
++		exported, err := rt.vm.ToGo(value)
++		if err != nil {
++			return nil, fmt.Errorf("options must be an object or a URL string")
++		}
++		object, ok := exported.(map[string]any)
 +		if !ok {
-+			return nil, fmt.Errorf("headers must be an object")
++			return nil, fmt.Errorf("options must be an object or a URL string")
 +		}
-+		for name, header := range headers {
-+			options.headers[name] = toString(header)
++		if raw, present := object["url"]; present {
++			options.url = toString(raw)
++		}
++		if raw, present := object["method"]; present {
++			options.method = strings.ToUpper(toString(raw))
++		}
++		if raw, present := object["body"]; present {
++			options.body = toString(raw)
++		}
++		if raw, present := object["headers"]; present {
++			headers, ok := raw.(map[string]any)
++			if !ok {
++				return nil, fmt.Errorf("headers must be an object")
++			}
++			for name, header := range headers {
++				options.headers[name] = toString(header)
++			}
 +		}
 +	}
 +
-+	return requireFetchURL(options)
-+}
-+
-+func requireFetchURL(options *balanceFetchOptions) (*balanceFetchOptions, error) {
 +	if strings.TrimSpace(options.url) == "" {
 +		return nil, fmt.Errorf("url is required")
 +	}
@@ -565,46 +504,45 @@ index 000000000..8043c4321
 +		request.Header.Set(name, value)
 +	}
 +
-+	// A channel base URL is an operator-managed deployment target, not arbitrary
-+	// user input: the relay already reaches it through GetHttpClient, which carries
-+	// no SSRF filter, so a private address or a non-standard port is legitimate
-+	// there. A fetch aimed at that exact origin follows the same policy; every
-+	// other target -- a URL the script hardcodes, or a redirect off the channel
-+	// origin -- keeps the project-wide SSRF checks, so a script still cannot probe
-+	// the host's own network.
-+	origin := requestOrigin(parsed)
-+	exempt := origin != "" && origin == rt.channelOrigin()
++	// A channel base URL is an operator-managed deployment target the relay
++	// already reaches through GetHttpClient, which carries no SSRF filter, so a
++	// private address or a non-standard port is legitimate there. A fetch aimed at
++	// that exact origin follows the same policy; every other target keeps the
++	// project-wide checks.
++	origin := balanceScriptOrigin(options.url)
++	exempt := origin != "" && rt.channel != nil && origin == balanceScriptOrigin(rt.channel.GetBaseURL())
 +
-+	var base *http.Client
++	base := service.GetSSRFProtectedHTTPClient()
 +	if exempt {
 +		base = service.GetHttpClient()
-+	} else {
-+		base = service.GetSSRFProtectedHTTPClient()
 +	}
 +	if base == nil {
 +		return 0, nil, "", fmt.Errorf("http client is not initialized")
 +	}
++
++	// Keep the client's own redirect policy, which re-validates every hop against
++	// the fetch setting, and add only what the script needs on top of it.
 +	client := *base
++	previous := client.CheckRedirect
 +	client.Timeout = balanceScriptFetchTimeout
 +	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 +		if len(via) >= balanceScriptMaxRedirects {
 +			return fmt.Errorf("stopped after %d redirects", balanceScriptMaxRedirects)
 +		}
-+		next := requestOrigin(request.URL)
++		next := balanceScriptOrigin(request.URL.String())
 +		if exempt {
-+			// The exemption is granted to the channel base URL only. Following a
++			// The exemption belongs to the channel base URL only. Following a
 +			// redirect elsewhere would let that trusted origin hand the request to a
-+			// host the script never named, so the hop is refused instead of being
-+			// re-judged.
++			// host the script never named, so the hop is refused.
 +			if next != origin {
 +				return fmt.Errorf("redirect to %s blocked: only the channel base URL %s is exempt from SSRF checks", next, origin)
 +			}
 +			return nil
 +		}
-+		// Re-judge every hop against the fetch setting: a public entry point must not
-+		// be able to redirect the script into a private service.
-+		if err := service.ValidateSSRFProtectedFetchURL(request.URL.String()); err != nil {
-+			return fmt.Errorf("redirect to %s blocked: %v", request.URL.String(), err)
++		if previous != nil {
++			if err := previous(request, via); err != nil {
++				return err
++			}
 +		}
 +		if next != origin {
 +			// Never carry the channel credential to an origin the script did not name.
@@ -631,27 +569,15 @@ index 000000000..8043c4321
 +	for name := range response.Header {
 +		headers[name] = response.Header.Get(name)
 +	}
-+
 +	return response.StatusCode, headers, string(payload), nil
 +}
 +
-+// channelOrigin normalizes the channel base URL to scheme://host:port, or "" when
-+// the base URL is absent or not http(s). An empty origin exempts nothing.
-+func (rt *balanceScriptRuntime) channelOrigin() string {
-+	if rt.channel == nil {
-+		return ""
-+	}
-+	parsed, err := url.Parse(rt.channel.GetBaseURL())
++// balanceScriptOrigin normalizes a URL to scheme://host:port so an implicit
++// default port compares equal to an explicit one ("https://h" matches
++// "https://h:443"). Anything that is not http(s) yields "", which exempts nothing.
++func balanceScriptOrigin(raw string) string {
++	parsed, err := url.Parse(raw)
 +	if err != nil {
-+		return ""
-+	}
-+	return requestOrigin(parsed)
-+}
-+
-+// requestOrigin normalizes a URL to scheme://host:port so an implicit default
-+// port compares equal to an explicit one ("https://h" matches "https://h:443").
-+func requestOrigin(parsed *url.URL) string {
-+	if parsed == nil {
 +		return ""
 +	}
 +	scheme := strings.ToLower(parsed.Scheme)
@@ -673,14 +599,14 @@ index 000000000..8043c4321
 +	return scheme + "://" + net.JoinHostPort(host, port)
 +}
 +
-+// toString converts an exported JavaScript value into a string without producing
-+// JS-style "[object Object]" noise for nil.
++// toString converts an exported JavaScript value into a string without rendering
++// nil as "<nil>".
 +func toString(value any) string {
-+	if value == nil {
-+		return ""
-+	}
 +	if text, ok := value.(string); ok {
 +		return text
++	}
++	if value == nil {
++		return ""
 +	}
 +	return fmt.Sprint(value)
 +}
