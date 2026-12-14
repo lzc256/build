@@ -382,3 +382,29 @@ Common errors:
 - `balance script error: TypeError: balance script state exceeds 65536 bytes`
 - `balance script error: TypeError: newapi.state.save() value is not JSON serializable: TypeError: Converting circular structure to JSON`
 - `balance script exceeds 65536 bytes` — the source itself is too large
+
+## Migrating from the goja engine
+
+An earlier version of this patch ran balance scripts on goja. `newapi` kept its
+shape and the limits did not move, but six behaviours follow the new engine:
+
+- `newapi.balance.set("abc")` now throws `newapi.balance.set() requires a number`
+  instead of storing NaN. Coerce first when the value comes from JSON:
+  `const n = Number(value); if (!Number.isFinite(n)) throw new Error("no balance");`
+- `newapi.state.save()` serializes with `JSON.stringify`: a `Date` keeps its
+  milliseconds, an `undefined` or function member is dropped instead of being
+  stored as `null`, keys keep insertion order, and `NaN`/`Infinity` become
+  `null` — only a cycle is an error now.
+- `newapi.state.get()` parses the stored state once. State that an older build
+  wrote double-encoded reads back as a string; peel it once and save it again:
+  `let s = newapi.state.get(); if (typeof s === "string") s = JSON.parse(s); newapi.state.save(s);`
+- `newapi.fetch()` wants strings: `url`, `method`, `body` and every header value
+  must be a string, otherwise the decoder throws its own message
+  (`json: cannot unmarshal number into Go struct field balanceFetchOptions.headers.a of type string`).
+  The old `options must be an object or a URL string` and `headers must be an object`
+  messages are gone.
+- `newapi.debug.log()` no longer hides a throwing `toString()`: the exception
+  reaches the script and fails the run.
+- Recursion is no longer cut at 256 frames; the engine's own depth limit applies.
+
+A script that only uses string headers and a numeric balance needs no change.
