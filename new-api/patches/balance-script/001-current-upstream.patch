@@ -107,15 +107,14 @@ index 1d5557acc..44b05212e 100644
  	result, err := withBalanceTimeout(func() (channelBalanceResult, error) {
 diff --git a/controller/channel_balance_script.go b/controller/channel_balance_script.go
 new file mode 100644
-index 000000000..f6c3ee129
+index 000000000..8bdcc2a36
 --- /dev/null
 +++ b/controller/channel_balance_script.go
-@@ -0,0 +1,499 @@
+@@ -0,0 +1,442 @@
 +package controller
 +
 +import (
 +	"context"
-+	"encoding/json"
 +	"errors"
 +	"fmt"
 +	"io"
@@ -142,7 +141,6 @@ index 000000000..f6c3ee129
 +	balanceScriptMaxBodyLen   = 1024 * 1024      // one fetch() response body
 +	balanceScriptMaxFetches   = 16               // fetch() calls per run
 +	balanceScriptMaxRedirects = 3                // redirects followed by fetch()
-+	balanceScriptStateUnwrap  = 8                // legacy double-encoded state steps
 +	balanceScriptMaxHeap      = 128 << 20        // retained memory one run may use
 +	balanceScriptScriptName   = "<balance_script>"
 +)
@@ -233,11 +231,9 @@ index 000000000..f6c3ee129
 +	}
 +
 +	rt := &balanceScriptRuntime{
-+		// Each run gets its own runtime, so a script that patches a builtin touches
-+		// nothing else. MemoryLimit is what the previous engine lacked: the run is
-+		// stopped once it keeps more than the budget, so no heap watchdog or
-+		// prototype hardening prelude is needed.
-+		vm:      moejs.NewRuntime(moejs.Options{MemoryLimit: balanceScriptMaxHeap, MutableIntrinsics: true}),
++		// Builtins are shared and frozen by default. Only the memory budget is
++		// per-run: a script that keeps more than that is interrupted.
++		vm:      moejs.NewRuntime(moejs.Options{MemoryLimit: balanceScriptMaxHeap}),
 +		ctx:     ctx,
 +		channel: channel,
 +	}
@@ -318,12 +314,10 @@ index 000000000..f6c3ee129
 +	if err != nil {
 +		return moejs.Undefined(), err
 +	}
-+	// JSON cannot carry Infinity, so a non-finite balance would make every later
-+	// JSON response fail to encode.
 +	if math.IsNaN(amount) {
 +		return moejs.Undefined(), realm.TypeError("newapi.balance.set() requires a number")
 +	}
-+	if math.IsInf(amount, 0) || amount > balanceScriptMaxBalance || amount < -balanceScriptMaxBalance {
++	if math.IsInf(amount, 0) || math.Abs(amount) > balanceScriptMaxBalance {
 +		return moejs.Undefined(), realm.TypeError("newapi.balance.set() requires a finite balance")
 +	}
 +	rt.balance = amount
@@ -337,9 +331,7 @@ index 000000000..f6c3ee129
 +		// String(v): an array joins its items, an object shows "[object Object]".
 +		text, err := realm.ToString(argument)
 +		if err != nil {
-+			// Its own toString threw; render it without running user code.
-+			parts = append(parts, realm.DisplayString(argument))
-+			continue
++			return moejs.Undefined(), err
 +		}
 +		parts = append(parts, text.GoString())
 +	}
@@ -359,45 +351,28 @@ index 000000000..f6c3ee129
 +}
 +
 +func (rt *balanceScriptRuntime) stateGet(realm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-+	// Corrupt or double-encoded state degrades to an empty object.
-+	raw := rt.channel.BalanceScriptState
-+	var decoded any
-+	for step := 0; step < balanceScriptStateUnwrap && raw != ""; step++ {
-+		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
-+			break
-+		}
-+		switch value := decoded.(type) {
-+		case map[string]any, []any:
-+			return rt.vm.FromGo(value)
-+		case string:
-+			raw = value
-+		default:
-+			return rt.vm.FromGo(map[string]any{})
-+		}
++	// Unreadable or absent state degrades to an empty object, so a script with no
++	// saved state yet starts fresh instead of failing.
++	if value, err := rt.vm.ParseJSONString(rt.channel.BalanceScriptState); err == nil {
++		return value, nil
 +	}
 +	return rt.vm.FromGo(map[string]any{})
 +}
 +
 +func (rt *balanceScriptRuntime) stateSave(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-+	// ToGo then json.Marshal reproduces what the previous engine wrote: a Date
-+	// stays RFC 3339, an undefined member stays null and members stay sorted, so
-+	// state saved by an existing script reads back byte for byte the same.
-+	exported, err := rt.vm.ToGo(moejs.Arg(args, 0))
-+	if err == nil {
-+		var encoded []byte
-+		if encoded, err = json.Marshal(exported); err == nil {
-+			return rt.setRawState(realm, string(encoded))
-+		}
++	encoded, err := rt.vm.AppendJSON(nil, moejs.Arg(args, 0))
++	if err != nil {
++		return moejs.Undefined(), realm.TypeError("newapi.state.save() value is not JSON serializable: %s", err)
 +	}
-+	return moejs.Undefined(), realm.TypeError("newapi.state.save() value is not JSON serializable: %s", err)
++	return rt.setRawState(realm, string(encoded))
 +}
 +
 +func (rt *balanceScriptRuntime) stateSaveRaw(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 +	text, err := realm.ToString(moejs.Arg(args, 0))
 +	if err != nil {
-+		return moejs.Undefined(), realm.TypeError("newapi.state.saveRaw() value is not JSON serializable: %s", err)
++		return moejs.Undefined(), err
 +	}
-+	encoded, err := json.Marshal(text.GoString())
++	encoded, err := rt.vm.AppendJSON(nil, moejs.String(text.GoString()))
 +	if err != nil {
 +		return moejs.Undefined(), realm.TypeError("newapi.state.saveRaw() value is not JSON serializable: %s", err)
 +	}
@@ -413,12 +388,13 @@ index 000000000..f6c3ee129
 +	return moejs.Undefined(), nil
 +}
 +
-+// balanceFetchOptions is the normalized argument of newapi.fetch().
++// balanceFetchOptions is the argument of newapi.fetch(); the JSON tags are the
++// JavaScript object's property names, decoded by Runtime.Unmarshal.
 +type balanceFetchOptions struct {
-+	url     string
-+	method  string
-+	headers map[string]string
-+	body    string
++	URL     string            `json:"url"`
++	Method  string            `json:"method"`
++	Headers map[string]string `json:"headers"`
++	Body    string            `json:"body"`
 +}
 +
 +func (rt *balanceScriptRuntime) fetch(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
@@ -442,48 +418,27 @@ index 000000000..f6c3ee129
 +	})
 +}
 +
++// parseFetchOptions accepts either a URL string or an options object.
 +func (rt *balanceScriptRuntime) parseFetchOptions(value moejs.Value) (*balanceFetchOptions, error) {
-+	options := &balanceFetchOptions{method: http.MethodGet, headers: map[string]string{}}
-+
++	options := &balanceFetchOptions{}
 +	if value.IsString() {
-+		options.url = value.AsString().GoString()
-+	} else {
-+		exported, err := rt.vm.ToGo(value)
-+		if err != nil {
-+			return nil, fmt.Errorf("options must be an object or a URL string")
-+		}
-+		object, ok := exported.(map[string]any)
-+		if !ok {
-+			return nil, fmt.Errorf("options must be an object or a URL string")
-+		}
-+		if raw, present := object["url"]; present {
-+			options.url = toString(raw)
-+		}
-+		if raw, present := object["method"]; present {
-+			options.method = strings.ToUpper(toString(raw))
-+		}
-+		if raw, present := object["body"]; present {
-+			options.body = toString(raw)
-+		}
-+		if raw, present := object["headers"]; present {
-+			headers, ok := raw.(map[string]any)
-+			if !ok {
-+				return nil, fmt.Errorf("headers must be an object")
-+			}
-+			for name, header := range headers {
-+				options.headers[name] = toString(header)
-+			}
-+		}
++		options.URL = value.AsString().GoString()
++	} else if err := rt.vm.Unmarshal(value, options); err != nil {
++		return nil, err
 +	}
-+
-+	if strings.TrimSpace(options.url) == "" {
++	if strings.TrimSpace(options.URL) == "" {
 +		return nil, fmt.Errorf("url is required")
++	}
++	if options.Method == "" {
++		options.Method = http.MethodGet
++	} else {
++		options.Method = strings.ToUpper(options.Method)
 +	}
 +	return options, nil
 +}
 +
 +func (rt *balanceScriptRuntime) doFetch(options *balanceFetchOptions) (int, map[string]string, string, error) {
-+	parsed, err := url.Parse(options.url)
++	parsed, err := url.Parse(options.URL)
 +	if err != nil {
 +		return 0, nil, "", fmt.Errorf("invalid url: %s", err)
 +	}
@@ -492,15 +447,15 @@ index 000000000..f6c3ee129
 +	}
 +
 +	var body io.Reader
-+	if options.body != "" {
-+		body = strings.NewReader(options.body)
++	if options.Body != "" {
++		body = strings.NewReader(options.Body)
 +	}
-+	request, err := http.NewRequestWithContext(rt.ctx, options.method, options.url, body)
++	request, err := http.NewRequestWithContext(rt.ctx, options.Method, options.URL, body)
 +	if err != nil {
 +		return 0, nil, "", err
 +	}
 +	request.Header.Set("User-Agent", "new-api/balance-script")
-+	for name, value := range options.headers {
++	for name, value := range options.Headers {
 +		request.Header.Set(name, value)
 +	}
 +
@@ -509,7 +464,7 @@ index 000000000..f6c3ee129
 +	// private address or a non-standard port is legitimate there. A fetch aimed at
 +	// that exact origin follows the same policy; every other target keeps the
 +	// project-wide checks.
-+	origin := balanceScriptOrigin(options.url)
++	origin := balanceScriptOrigin(options.URL)
 +	exempt := origin != "" && rt.channel != nil && origin == balanceScriptOrigin(rt.channel.GetBaseURL())
 +
 +	base := service.GetSSRFProtectedHTTPClient()
@@ -597,18 +552,6 @@ index 000000000..f6c3ee129
 +		}
 +	}
 +	return scheme + "://" + net.JoinHostPort(host, port)
-+}
-+
-+// toString converts an exported JavaScript value into a string without rendering
-+// nil as "<nil>".
-+func toString(value any) string {
-+	if text, ok := value.(string); ok {
-+		return text
-+	}
-+	if value == nil {
-+		return ""
-+	}
-+	return fmt.Sprint(value)
 +}
 diff --git a/model/channel.go b/model/channel.go
 index c15f10675..65784f42d 100644

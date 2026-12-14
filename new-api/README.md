@@ -249,8 +249,8 @@ so an implicit global (`x = 1`) still works. Standard ECMAScript is available an
 nothing else: `JSON`, `Math`, `Date`, `String`/`Array`/`Object` methods, regular
 expressions, `try`/`catch`, `class`, closures, `let`/`const`, template strings,
 `Promise`, `BigInt`, `Proxy`. There is no `require()`, no `process`, no timers and
-no `print()`. Each run gets its own runtime and its own copy of the builtins, so a
-script may patch a prototype without affecting anything else.
+no `print()`. Each run gets its own runtime, and the builtins it shares are frozen:
+patching a prototype is ignored in sloppy mode and throws in strict mode.
 
 ## Example Scripts
 
@@ -380,5 +380,5 @@ Common errors:
 - `newapi.fetch(): called more than 16 times`
 - `newapi.fetch(): response body exceeds 1048576 bytes`
 - `balance script error: TypeError: balance script state exceeds 65536 bytes`
-- `balance script error: newapi.state.save() value is not JSON serializable: json: unsupported value: NaN`
+- `balance script error: TypeError: newapi.state.save() value is not JSON serializable: TypeError: Converting circular structure to JSON`
 - `balance script exceeds 65536 bytes` — the source itself is too large
