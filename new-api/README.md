@@ -117,8 +117,9 @@ This document describes the custom balance script feature for new-api channels.
 ## Overview
 
 Balance scripts fetch a channel balance by running a short JavaScript program on
-an embedded engine (goja). Nothing is spawned: the script runs in-process, so
-there is no interpreter binary, no pip package and no wrapper process.
+the embedded moejs engine — the one new-api already runs its task plugins on.
+Nothing is spawned: the script runs in-process, so there is no interpreter binary,
+no extra module and no wrapper process.
 
 **Important**: Scripts MUST call `newapi.balance.set()` to return the balance.
 `print()`, `require()` and file/process/socket access do not exist.
@@ -146,37 +147,34 @@ it reports none.
 
 ### Dependency handling
 
-The patch deliberately does not touch `go.mod`/`go.sum`. Pinning dependency
-versions there means every upstream bump of the same lines conflicts, which
-breaks the build for commits the patch would otherwise survive. Instead the
-image resolves the runtime dependency itself:
-
-```dockerfile
-RUN go get github.com/dop251/goja@v0.0.0-20261024144015-2a9269b6b6de
-```
-
-Local builds therefore need the same step once after applying the patch.
+moejs is already a dependency of upstream new-api, which runs its task plugins on
+it, so the patch adds nothing to `go.mod`/`go.sum` and the image needs no extra
+build step. The engine is alpha and its API may still change: an upstream bump
+that reshapes what this patch calls fails the build, not the running service. The
+patch keeps that surface small — create a runtime, compile a classic script,
+install host functions, convert values, interrupt.
 
 ### Resource limits and trust model
 
-goja has no memory or step budget and cannot be interrupted inside a host
-call, so the envelope is built from the pieces that do exist:
+moejs budgets the memory one runtime keeps and can be interrupted from another
+goroutine, so the envelope is:
 
 | Guard | Value | Why |
 |---|---|---|
 | wall clock | 30s | `Runtime.Interrupt`, polled between VM instructions |
+| retained memory | 128MB | `Options.MemoryLimit`; the engine measures what the run still holds, so garbage does not count, and stops the script itself |
 | per fetch | 10s, 16 calls, 1MB body | bounds the one call that cannot be interrupted |
-| heap growth | 128MB, sampled every 50ms | catches growth over time, not a single huge allocation |
-| JS call depth | 256 | goja `SetMaxCallStackSize` |
-| string results | 1MB | `repeat()`/`padStart()`/`padEnd()` are wrapped |
-| data nesting | 128 levels / 20000 nodes | `JSON.parse`, `JSON.stringify`, `state.save` |
-| binary buffers | removed | `ArrayBuffer` and the typed arrays allocate the requested size up front |
+| oversized single results | — | `repeat`, `padStart`, `padEnd` and `new ArrayBuffer` throw a catchable `RangeError` once past what the budget leaves |
+| dynamic code | 1MiB of source | the engine's default `MaxDynamicSource` caps `eval` and `new Function` |
+| collected text / state / source | 72KiB / 64KiB / 64KiB | what the script logs, persists and is itself |
 
-Scripts still run **in the server process**: a Go-level stack overflow from
-runaway recursion is unrecoverable and would take the whole instance with it.
-Treat `ChannelWrite` as a trusted-admin permission — do not hand it to people
-who may write hostile scripts. If that ever changes, the answer is process
-isolation (subprocess plus rlimit/cgroup), not a different engine.
+Scripts still run **in the server process**: the engine stops a runaway script by
+interrupt — which runs no `catch` or `finally` — or by the memory budget, and a
+panic escaping a host function is recovered into a script error. Treat
+`ChannelWrite` as a trusted-admin permission: a script reads the channel's key and
+writes its balance, so do not hand it to people who may write hostile scripts. If
+that ever changes, the answer is process isolation (subprocess plus rlimit/cgroup),
+not a different engine.
 
 ## API Reference
 
@@ -246,10 +244,13 @@ message text is capped at 72 KiB; further lines are dropped.
 
 ## JavaScript Environment
 
-Standard ECMAScript is available and nothing else: `JSON`, `Math`, `Date`,
-`String`/`Array`/`Object` methods, regular expressions, `try`/`catch`,
-`class`, closures, `let`/`const`, template strings. There is no `require()`,
-no `process`, no timers and no `print()`.
+Scripts are classic JavaScript, sloppy mode unless they start with `"use strict"`,
+so an implicit global (`x = 1`) still works. Standard ECMAScript is available and
+nothing else: `JSON`, `Math`, `Date`, `String`/`Array`/`Object` methods, regular
+expressions, `try`/`catch`, `class`, closures, `let`/`const`, template strings,
+`Promise`, `BigInt`, `Proxy`. There is no `require()`, no `process`, no timers and
+no `print()`. Each run gets its own runtime and its own copy of the builtins, so a
+script may patch a prototype without affecting anything else.
 
 ## Example Scripts
 
@@ -340,21 +341,23 @@ newapi.balance.set(JSON.parse(resp.body).balance);
 There is no process sandbox any more; isolation comes from the engine's empty
 environment plus caps at every entry point:
 
-1. **No host capability by default**: a fresh goja runtime only knows
-   ECMAScript. File system, processes, sockets and `require()` are not exposed.
+1. **No host capability by default**: a fresh moejs runtime knows ECMAScript and
+   the `newapi` object this patch installs. File system, processes, sockets and
+   `require()` are not exposed.
 2. **Single egress path**: `newapi.fetch()` is the only network call, restricted
    to `http`/`https`, and it refuses loopback, private, link-local and multicast
    addresses (it dials the resolved IP itself, so DNS answers cannot change
    between the check and the connection).
 3. **Entry-point limits**: 30s wall clock (the VM is interrupted, not killed),
-   10s per request, 1 MiB per response, 16 fetches per run, 256 call depth,
-   72 KiB of messages, 64 KiB of state, 64 KiB of script source.
+   10s per request, 1 MiB per response, 16 fetches per run, 128 MiB of retained
+   memory, 72 KiB of messages, 64 KiB of state, 64 KiB of script source.
 4. **Panic isolation**: an exception escaping the engine is returned as a script
    error instead of crashing the process.
 
-Known gap: there is no per-run memory cap. A runaway script can still allocate
-through ordinary JS value construction; only the entry-point sizes above bound
-it. Script authors are expected to be trusted channel administrators.
+Every size above is enforced by the host or by the engine, so a runaway script is
+stopped instead of being allowed to exhaust the process. What a script may still
+do with the balance and the key it is handed is bounded by `ChannelWrite`, so
+script authors are expected to be trusted channel administrators.
 
 ## Error Handling
 
@@ -362,8 +365,8 @@ Script errors are returned as `balance script error: ...` with the position of
 the failure:
 
 ```
-balance script error: TypeError: Cannot read property 'foo' of undefined
-    at <balance_script>:2:6(5)
+balance script error: TypeError: Cannot read properties of null (reading 'foo')
+    at <balance_script>:2:1
 ```
 
 Common errors:
@@ -371,9 +374,11 @@ Common errors:
 - `balance script error: ...` — the script threw (message includes line/column)
 - `balance script error: newapi.balance.set() was never called` — no result set
 - `balance script error: balance script timed out after 30s` — exceeded 30s
+- `balance script error: balance script kept more than 128 MB in memory` — exceeded the memory budget
 - `newapi.fetch(): unsupported scheme "file", only http and https are allowed`
 - `newapi.fetch(): address 127.0.0.1 is not allowed` — private target blocked
 - `newapi.fetch(): called more than 16 times`
 - `newapi.fetch(): response body exceeds 1048576 bytes`
 - `balance script error: TypeError: balance script state exceeds 65536 bytes`
+- `balance script error: newapi.state.save() value is not JSON serializable: json: unsupported value: NaN`
 - `balance script exceeds 65536 bytes` — the source itself is too large

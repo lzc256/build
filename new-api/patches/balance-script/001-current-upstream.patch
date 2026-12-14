@@ -1,19 +1,5 @@
-diff --git a/Dockerfile b/Dockerfile
-index ce588b6e7..1f12e7953 100644
---- a/Dockerfile
-+++ b/Dockerfile
-@@ -26,6 +26,9 @@ RUN go mod download
- 
- COPY . .
- COPY --from=builder /build/web/dist ./web/dist
-+# Balance scripts run on goja; the requirement is resolved here instead of
-+# being pinned in the patch, so upstream go.mod changes cannot break it.
-+RUN go get github.com/dop251/goja@v0.0.0-20261024144015-2a9269b6b6de
- RUN go build -pgo="$(go list -m -f '{{.Dir}}' github.com/MoeForge/moejs)/default.pgo" -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=$(cat VERSION)'" -o new-api
- 
- FROM debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a
 diff --git a/controller/channel-billing.go b/controller/channel-billing.go
-index 7c04953d3..6f3def407 100644
+index c736272fd..9236be620 100644
 --- a/controller/channel-billing.go
 +++ b/controller/channel-billing.go
 @@ -61,6 +61,7 @@ type channelBalanceResult struct {
@@ -121,10 +107,10 @@ index 1d5557acc..44b05212e 100644
  	result, err := withBalanceTimeout(func() (channelBalanceResult, error) {
 diff --git a/controller/channel_balance_script.go b/controller/channel_balance_script.go
 new file mode 100644
-index 000000000..01115170f
+index 000000000..8043c4321
 --- /dev/null
 +++ b/controller/channel_balance_script.go
-@@ -0,0 +1,674 @@
+@@ -0,0 +1,573 @@
 +package controller
 +
 +import (
@@ -137,34 +123,28 @@ index 000000000..01115170f
 +	"net"
 +	"net/http"
 +	"net/url"
-+	"runtime/metrics"
 +	"strconv"
 +	"strings"
 +	"time"
 +
++	"github.com/MoeForge/moejs"
 +	"github.com/QuantumNous/new-api/model"
 +	"github.com/QuantumNous/new-api/service"
-+	"github.com/dop251/goja"
 +)
 +
 +const (
-+	balanceScriptTimeout       = 30 * time.Second      // wall clock cap for a whole script run
-+	balanceScriptFetchTimeout  = 10 * time.Second      // per-request cap inside fetch()
-+	balanceScriptMaxMessage    = 72 * 1024             // 72KB cap on collected debug output (extra room for state JSON)
-+	balanceScriptMaxStateLen   = 65536                 // 64KB max state size
-+	balanceScriptMaxSourceLen  = 65536                 // 64KB max script size
-+	balanceScriptMaxBalance    = 1e12                  // bounds balance.set() so a bad value cannot break JSON encoding
-+	balanceScriptMaxBodyLen    = 1024 * 1024           // 1MB cap on a single fetch() response body
-+	balanceScriptMaxFetches    = 16                    // max fetch() calls per run
-+	balanceScriptMaxCallStack  = 256                   // max JS call depth
-+	balanceScriptMaxRedirects  = 3                     // max HTTP redirects followed by fetch()
-+	balanceScriptStateUnwrap   = 8                     // max JSON string unwrapping steps for legacy state
-+	balanceScriptMaxStringLen  = 1 << 20               // max result length of repeat()/padStart()/padEnd()
-+	balanceScriptMaxDataDepth  = 128                   // max nesting for data handed to JSON/state helpers
-+	balanceScriptMaxDataNodes  = 20000                 // max nodes walked when checking that nesting
-+	balanceScriptMaxHeapGrowth = 128 << 20             // heap growth a single run may cause before it is stopped
-+	balanceScriptHeapSample    = 50 * time.Millisecond // heap watchdog sampling interval
-+	balanceScriptScriptName    = "<balance_script>"    //
++	balanceScriptTimeout      = 30 * time.Second   // wall clock cap for a whole script run
++	balanceScriptFetchTimeout = 10 * time.Second   // per-request cap inside fetch()
++	balanceScriptMaxMessage   = 72 * 1024          // 72KB cap on collected debug output (extra room for state JSON)
++	balanceScriptMaxStateLen  = 65536              // 64KB max state size
++	balanceScriptMaxSourceLen = 65536              // 64KB max script size
++	balanceScriptMaxBalance   = 1e12               // bounds balance.set() so a bad value cannot break JSON encoding
++	balanceScriptMaxBodyLen   = 1024 * 1024        // 1MB cap on a single fetch() response body
++	balanceScriptMaxFetches   = 16                 // max fetch() calls per run
++	balanceScriptMaxRedirects = 3                  // max HTTP redirects followed by fetch()
++	balanceScriptStateUnwrap  = 8                  // max JSON string unwrapping steps for legacy state
++	balanceScriptMaxHeap      = 128 << 20          // retained memory one run may use; the engine stops it when it passes
++	balanceScriptScriptName   = "<balance_script>" //
 +)
 +
 +// updateChannelBalanceScript executes a user-defined JavaScript script to fetch channel balance.
@@ -172,7 +152,7 @@ index 000000000..01115170f
 +// The script talks to the host through the single global object `newapi`:
 +//
 +//	newapi.environ.CHANNEL_BASE_URL   // channel base URL
-+//	newapi.environ.CHANNEL_KEY        // API key (multi-key channels: all keys joined by ",")
++//	newapi.environ.CHANNEL_KEY        // API key (multi-key channels: all keys joined with ",")
 +//	newapi.environ.CHANNEL_TYPE       // channel type integer, as string
 +//	newapi.environ.CHANNEL_ID         // channel id, as string
 +//	newapi.environ.CHANNEL_IS_MULTI_KEY // "1" for multi-key channels, "0" otherwise
@@ -193,10 +173,9 @@ index 000000000..01115170f
 +// print(), require(), file system, processes and raw sockets are not available.
 +//
 +// Limits are enforced at the entry points rather than through a process sandbox:
-+// script size, one response body, fetch count, call depth, collected messages and
-+// state size are all capped, and the whole run is interrupted after the wall clock
-+// timeout. A runaway script can therefore still allocate memory through plain JS
-+// value construction; that is accepted.
++// script size, one response body, fetch count, collected messages and state size
++// are all capped, the whole run is interrupted after the wall clock timeout, and
++// the engine stops a script that keeps more than balanceScriptMaxHeap in memory.
 +func updateChannelBalanceScript(channel *model.Channel, script string) (float64, string, error) {
 +	// Acquire per-channel lock to serialize state read/write
 +	lock := model.GetChannelPollingLock(channel.Id)
@@ -207,7 +186,7 @@ index 000000000..01115170f
 +		return 0, "", fmt.Errorf("balance script exceeds %d bytes", balanceScriptMaxSourceLen)
 +	}
 +
-+	program, err := goja.Compile(balanceScriptScriptName, script, false)
++	program, err := moejs.CompileScript(balanceScriptScriptName, script)
 +	if err != nil {
 +		return 0, "", fmt.Errorf("balance script error: %s", err)
 +	}
@@ -225,8 +204,7 @@ index 000000000..01115170f
 +	})
 +	defer timer.Stop()
 +
-+	_, err = runtime.run(program)
-+	if err != nil {
++	if err := runtime.run(program); err != nil {
 +		return 0, "", err
 +	}
 +
@@ -246,9 +224,9 @@ index 000000000..01115170f
 +}
 +
 +// balanceScriptRuntime is the host side of a single script run: it owns the
-+// goja runtime and collects everything the script reports back.
++// moejs runtime and collects everything the script reports back.
 +type balanceScriptRuntime struct {
-+	vm      *goja.Runtime
++	vm      *moejs.Runtime
 +	ctx     context.Context
 +	channel *model.Channel
 +
@@ -276,317 +254,217 @@ index 000000000..01115170f
 +	}
 +
 +	rt := &balanceScriptRuntime{
-+		vm:      goja.New(),
++		// MutableIntrinsics keeps the builtins patchable, as they were on the
++		// goja runtime this replaced: each run builds its own runtime and
++		// discards it, so a script that patches a prototype touches nothing
++		// else. MemoryLimit is what goja lacked: the engine measures what the
++		// run still keeps and stops a script that passes the budget, so the
++		// heap watchdog and the prototype hardening prelude are gone.
++		vm: moejs.NewRuntime(moejs.Options{
++			MemoryLimit:       balanceScriptMaxHeap,
++			MutableIntrinsics: true,
++		}),
 +		ctx:     ctx,
 +		channel: channel,
 +	}
-+	rt.vm.SetMaxCallStackSize(balanceScriptMaxCallStack)
 +
-+	// goja exposes ArrayBuffer and the typed arrays, whose constructors allocate
-+	// the requested length immediately (allocByteSlice -> make([]byte, size)).
-+	// One line would otherwise be enough to take the process down, and a balance
-+	// script has no use for binary buffers.
-+	for _, name := range balanceScriptDisabledGlobals {
-+		_ = rt.vm.GlobalObject().Delete(name)
-+	}
-+
-+	environ := rt.vm.NewObject()
-+	for name, value := range map[string]string{
-+		"CHANNEL_BASE_URL":     channel.GetBaseURL(),
-+		"CHANNEL_KEY":          key,
-+		"CHANNEL_TYPE":         strconv.Itoa(channel.Type),
-+		"CHANNEL_ID":           strconv.Itoa(channel.Id),
-+		"CHANNEL_IS_MULTI_KEY": isMultiKey,
-+	} {
-+		_ = environ.Set(name, value)
-+	}
-+
-+	state := rt.vm.NewObject()
-+	_ = state.Set("get", rt.stateGet)
-+	_ = state.Set("getRaw", rt.stateGetRaw)
-+	_ = state.Set("save", rt.stateSave)
-+	_ = state.Set("saveRaw", rt.stateSaveRaw)
-+
-+	balance := rt.vm.NewObject()
-+	_ = balance.Set("set", rt.balanceSet)
-+
-+	debug := rt.vm.NewObject()
-+	_ = debug.Set("log", rt.debugLog)
-+
-+	newapi := rt.vm.NewObject()
-+	_ = newapi.Set("environ", environ)
-+	_ = newapi.Set("state", state)
-+	_ = newapi.Set("balance", balance)
-+	_ = newapi.Set("debug", debug)
-+	_ = newapi.Set("fetch", rt.fetch)
-+
-+	_ = rt.vm.Set("newapi", newapi)
-+
-+	// The prelude has to run after newapi exists: it wraps state.save().
-+	if _, err := rt.vm.RunString(balanceScriptHardeningPrelude()); err != nil {
++	// One map installs the whole API: moejs converts Go maps lazily, one member
++	// at a time, and a NativeFunc member becomes the JavaScript function.
++	if err := rt.vm.SetGlobal("newapi", map[string]any{
++		"environ": map[string]string{
++			"CHANNEL_BASE_URL":     channel.GetBaseURL(),
++			"CHANNEL_KEY":          key,
++			"CHANNEL_TYPE":         strconv.Itoa(channel.Type),
++			"CHANNEL_ID":           strconv.Itoa(channel.Id),
++			"CHANNEL_IS_MULTI_KEY": isMultiKey,
++		},
++		"state": map[string]any{
++			"get":     moejs.NativeFunc(rt.stateGet),
++			"getRaw":  moejs.NativeFunc(rt.stateGetRaw),
++			"save":    moejs.NativeFunc(rt.stateSave),
++			"saveRaw": moejs.NativeFunc(rt.stateSaveRaw),
++		},
++		"balance": map[string]any{
++			"set": moejs.NativeFunc(rt.balanceSet),
++		},
++		"debug": map[string]any{
++			"log": moejs.NativeFunc(rt.debugLog),
++		},
++		"fetch": moejs.NativeFunc(rt.fetch),
++	}); err != nil {
 +		rt.initErr = fmt.Errorf("failed to prepare the balance script runtime: %w", err)
 +	}
 +
 +	return rt
 +}
 +
-+// run executes the compiled program and converts goja failures into plain errors.
-+func (rt *balanceScriptRuntime) run(program *goja.Program) (result goja.Value, err error) {
++// run executes the compiled program and converts a host failure into a plain error.
++func (rt *balanceScriptRuntime) run(program *moejs.Script) (err error) {
 +	defer func() {
-+		// goja converts JS exceptions itself, but a panic escaping a host callback
-+		// would otherwise take the whole server down.
++		// moejs turns a returned Go error into a JavaScript throw, but a panic
++		// escaping a host callback would take the whole server down.
 +		if recovered := recover(); recovered != nil {
 +			err = fmt.Errorf("balance script panic: %v", recovered)
 +		}
 +	}()
 +
 +	if rt.initErr != nil {
-+		return nil, rt.initErr
++		return rt.initErr
 +	}
 +
-+	stopWatch := rt.watchHeap()
-+	defer stopWatch()
-+
-+	result, err = rt.vm.RunProgram(program)
-+	if err == nil {
-+		return result, nil
++	if _, err = rt.vm.RunScript(program); err == nil {
++		return nil
 +	}
 +
-+	var interrupted *goja.InterruptedError
++	var interrupted *moejs.InterruptedError
 +	if errors.As(err, &interrupted) {
-+		return nil, fmt.Errorf("balance script error: %v", interrupted.Value())
++		// A memory-limit hit arrives as an interrupt whose value is the
++		// engine's *MemoryLimitError, which unwraps to moejs.ErrMemoryLimit.
++		var limit *moejs.MemoryLimitError
++		if errors.As(err, &limit) {
++			return fmt.Errorf("balance script error: balance script kept more than %d MB in memory", balanceScriptMaxHeap>>20)
++		}
++		return fmt.Errorf("balance script error: %v", interrupted.Value)
 +	}
 +
-+	var exception *goja.Exception
++	var exception *moejs.Exception
 +	if errors.As(err, &exception) {
-+		return nil, fmt.Errorf("balance script error: %s", exception.String())
++		// StackTrace renders "Name: message" plus the position it was thrown
++		// at. A thrown primitive has no stack, so its own rendering is used.
++		reason := rt.vm.StackTrace(exception)
++		if reason == "" {
++			reason = exception.Error()
++		}
++		return fmt.Errorf("balance script error: %s", reason)
 +	}
 +
-+	return nil, fmt.Errorf("balance script error: %w", err)
++	return fmt.Errorf("balance script error: %w", err)
 +}
 +
 +func (rt *balanceScriptRuntime) message() string {
 +	return strings.Join(rt.lines, "\n")
 +}
 +
-+func (rt *balanceScriptRuntime) balanceSet(call goja.FunctionCall) goja.Value {
-+	value := call.Argument(0)
-+	if goja.IsUndefined(value) || goja.IsNull(value) || goja.IsNaN(value) {
-+		panic(rt.vm.NewTypeError("newapi.balance.set() requires a number"))
++func (rt *balanceScriptRuntime) balanceSet(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
++	value := moejs.Arg(args, 0)
++	if value.IsNullish() {
++		return moejs.Undefined(), realm.TypeError("newapi.balance.set() requires a number")
 +	}
-+	amount := value.ToFloat()
++	// ToNumber, not AsNumber: a script may pass the amount as a string, and
++	// that must keep working.
++	amount, err := realm.ToNumber(value)
++	if err != nil {
++		return moejs.Undefined(), err
++	}
++	if math.IsNaN(amount) {
++		return moejs.Undefined(), realm.TypeError("newapi.balance.set() requires a number")
++	}
 +	// The previous runtime passed the balance through JSON, which cannot carry
 +	// Infinity, so an out-of-range value failed there. Keep that guarantee: a
 +	// stored non-finite balance makes every later JSON response fail to encode.
 +	if math.IsInf(amount, 0) || amount > balanceScriptMaxBalance || amount < -balanceScriptMaxBalance {
-+		panic(rt.vm.NewTypeError("newapi.balance.set() requires a finite balance"))
++		return moejs.Undefined(), realm.TypeError("newapi.balance.set() requires a finite balance")
 +	}
 +	rt.balance = amount
 +	rt.hasBalance = true
-+	return goja.Undefined()
++	return moejs.Undefined(), nil
 +}
 +
-+func (rt *balanceScriptRuntime) debugLog(call goja.FunctionCall) goja.Value {
-+	parts := make([]string, 0, len(call.Arguments))
-+	for _, argument := range call.Arguments {
-+		parts = append(parts, argument.String())
++func (rt *balanceScriptRuntime) debugLog(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
++	parts := make([]string, 0, len(args))
++	for _, argument := range args {
++		// String(v) is what a script saw before: an array joins its items, an
++		// object shows "[object Object]" and a Date shows its local form.
++		text, err := realm.ToString(argument)
++		if err != nil {
++			// Its own toString threw. Render it without running user code
++			// instead of failing the debug line.
++			parts = append(parts, realm.DisplayString(argument))
++			continue
++		}
++		parts = append(parts, text.GoString())
 +	}
 +	line := strings.Join(parts, " ")
 +
 +	if rt.truncated || rt.messageLen+len(line)+1 > balanceScriptMaxMessage {
 +		rt.truncated = true
-+		return goja.Undefined()
++		return moejs.Undefined(), nil
 +	}
 +	rt.lines = append(rt.lines, line)
 +	rt.messageLen += len(line) + 1
-+	return goja.Undefined()
++	return moejs.Undefined(), nil
 +}
 +
-+func (rt *balanceScriptRuntime) stateGetRaw(call goja.FunctionCall) goja.Value {
-+	return rt.vm.ToValue(rt.channel.BalanceScriptState)
++func (rt *balanceScriptRuntime) stateGetRaw(realm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
++	return moejs.String(rt.channel.BalanceScriptState), nil
 +}
 +
-+func (rt *balanceScriptRuntime) stateGet(call goja.FunctionCall) goja.Value {
++func (rt *balanceScriptRuntime) stateGet(realm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
 +	// Tolerate corrupt or double-encoded state by unwrapping JSON strings until a
 +	// dict/list is obtained, falling back to an empty object.
 +	raw := rt.channel.BalanceScriptState
 +	var decoded any
 +	for step := 0; step < balanceScriptStateUnwrap; step++ {
 +		if raw == "" {
-+			return rt.vm.NewObject()
++			return rt.emptyObject(realm)
 +		}
 +		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
-+			return rt.vm.NewObject()
++			return rt.emptyObject(realm)
 +		}
 +		switch value := decoded.(type) {
 +		case map[string]any, []any:
-+			return rt.vm.ToValue(value)
++			return rt.vm.FromGo(value)
 +		case string:
 +			raw = value
 +		default:
-+			return rt.vm.NewObject()
++			return rt.emptyObject(realm)
 +		}
 +	}
-+	return rt.vm.NewObject()
++	return rt.emptyObject(realm)
 +}
 +
-+func (rt *balanceScriptRuntime) stateSave(call goja.FunctionCall) goja.Value {
-+	encoded, err := json.Marshal(call.Argument(0).Export())
++func (rt *balanceScriptRuntime) emptyObject(realm *moejs.Realm) (moejs.Value, error) {
++	object, err := rt.vm.FromGo(map[string]any{})
 +	if err != nil {
-+		panic(rt.vm.NewTypeError("newapi.state.save() value is not JSON serializable: %s", err))
++		return moejs.Undefined(), realm.TypeError("newapi.state.get() could not build an empty state: %s", err)
 +	}
-+	rt.setRawState(string(encoded))
-+	return goja.Undefined()
++	return object, nil
 +}
 +
-+func (rt *balanceScriptRuntime) stateSaveRaw(call goja.FunctionCall) goja.Value {
-+	encoded, err := json.Marshal(call.Argument(0).String())
++func (rt *balanceScriptRuntime) stateSave(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
++	// ToGo then json.Marshal, exactly what Export()+json.Marshal did: a Date
++	// stays RFC 3339 in the host's zone, an undefined member stays null and the
++	// members stay sorted, so state written by an existing script reads back
++	// byte for byte the same.
++	exported, err := rt.vm.ToGo(moejs.Arg(args, 0))
++	if err == nil {
++		var encoded []byte
++		if encoded, err = json.Marshal(exported); err == nil {
++			return rt.setRawState(realm, string(encoded))
++		}
++	}
++	return moejs.Undefined(), realm.TypeError("newapi.state.save() value is not JSON serializable: %s", err)
++}
++
++func (rt *balanceScriptRuntime) stateSaveRaw(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
++	text, err := realm.ToString(moejs.Arg(args, 0))
 +	if err != nil {
-+		panic(rt.vm.NewTypeError("newapi.state.saveRaw() value is not JSON serializable: %s", err))
++		return moejs.Undefined(), realm.TypeError("newapi.state.saveRaw() value is not JSON serializable: %s", err)
 +	}
-+	rt.setRawState(string(encoded))
-+	return goja.Undefined()
-+}
-+
-+// balanceScriptDisabledGlobals are the constructors that can allocate an
-+// arbitrary amount of memory in a single call.
-+var balanceScriptDisabledGlobals = []string{
-+	"ArrayBuffer", "SharedArrayBuffer", "DataView",
-+	"Int8Array", "Uint8Array", "Uint8ClampedArray",
-+	"Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
-+	"Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
-+}
-+
-+// balanceScriptHardeningPrelude closes the remaining single-call amplification
-+// paths and the runaway-recursion paths. goja offers no memory or step budget,
-+// so everything that can blow up in one operation is bounded here; growth over
-+// time is caught by watchHeap.
-+func balanceScriptHardeningPrelude() string {
-+	return fmt.Sprintf(`
-+(function (global) {
-+	var MAX_STRING = %d, MAX_DEPTH = %d, MAX_NODES = %d;
-+	var RangeErrorCtor = RangeError;
-+
-+	function fail(message) { throw new RangeErrorCtor(message); }
-+
-+	var repeat = String.prototype.repeat;
-+	String.prototype.repeat = function (count) {
-+		var times = Math.floor(Number(count));
-+		if (times > 0 && this.length * times > MAX_STRING) fail("repeat() result is too large");
-+		return repeat.apply(this, arguments);
-+	};
-+
-+	var padStart = String.prototype.padStart;
-+	String.prototype.padStart = function (length) {
-+		if (Number(length) > MAX_STRING) fail("padStart() result is too large");
-+		return padStart.apply(this, arguments);
-+	};
-+
-+	var padEnd = String.prototype.padEnd;
-+	String.prototype.padEnd = function (length) {
-+		if (Number(length) > MAX_STRING) fail("padEnd() result is too large");
-+		return padEnd.apply(this, arguments);
-+	};
-+
-+	// Walks iteratively so the check itself cannot overflow the stack.
-+	function tooDeep(value) {
-+		var values = [value], depths = [0], seen = 0;
-+		while (values.length) {
-+			var current = values.pop(), depth = depths.pop();
-+			if (current === null || typeof current !== "object") continue;
-+			if (++seen > MAX_NODES) return true;
-+			if (depth >= MAX_DEPTH) return true;
-+			for (var key in current) {
-+				var child = current[key];
-+				if (child !== null && typeof child === "object") {
-+					values.push(child);
-+					depths.push(depth + 1);
-+				}
-+			}
-+		}
-+		return false;
++	encoded, err := json.Marshal(text.GoString())
++	if err != nil {
++		return moejs.Undefined(), realm.TypeError("newapi.state.saveRaw() value is not JSON serializable: %s", err)
 +	}
-+
-+	var stringify = JSON.stringify;
-+	JSON.stringify = function (value) {
-+		if (arguments.length > 0 && tooDeep(value)) fail("JSON.stringify() input is nested too deeply");
-+		return stringify.apply(JSON, arguments);
-+	};
-+
-+	var parse = JSON.parse;
-+	JSON.parse = function (text) {
-+		if (typeof text === "string") {
-+			var depth = 0;
-+			for (var i = 0; i < text.length; i++) {
-+				var character = text.charAt(i);
-+				if (character === "[" || character === "{") {
-+					if (++depth > MAX_DEPTH) fail("JSON.parse() input is nested too deeply");
-+				} else if (character === "]" || character === "}") {
-+					if (depth > 0) depth--;
-+				}
-+			}
-+		}
-+		return parse.apply(JSON, arguments);
-+	};
-+
-+	var save = global.newapi.state.save;
-+	global.newapi.state.save = function (value) {
-+		if (tooDeep(value)) fail("state.save() value is nested too deeply");
-+		return save.apply(global.newapi.state, arguments);
-+	};
-+})(this);
-+`, balanceScriptMaxStringLen, balanceScriptMaxDataDepth, balanceScriptMaxDataNodes)
++	return rt.setRawState(realm, string(encoded))
 +}
 +
-+// watchHeap interrupts the run when it grows the live heap past the budget.
-+// Go cannot attribute allocations to a goroutine, so the comparison is against
-+// a baseline with a generous budget: it catches runaway growth, and a busy
-+// server is unlikely to add this much live heap inside one script run. Two
-+// consecutive samples have to agree, so a burst from another request does not
-+// fail the script.
-+func (rt *balanceScriptRuntime) watchHeap() func() {
-+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
-+	metrics.Read(sample)
-+	// An unknown metric name reads back as KindBad, and Value.Uint64() on it
-+	// panics. A panic in this goroutine would take the process down, so give up
-+	// on the watchdog instead.
-+	if sample[0].Value.Kind() != metrics.KindUint64 {
-+		return func() {}
-+	}
-+	baseline := sample[0].Value.Uint64()
-+
-+	stop := make(chan struct{})
-+	go func() {
-+		ticker := time.NewTicker(balanceScriptHeapSample)
-+		defer ticker.Stop()
-+		overBudget := 0
-+		for {
-+			select {
-+			case <-stop:
-+				return
-+			case <-ticker.C:
-+				metrics.Read(sample)
-+				if sample[0].Value.Uint64() <= baseline+balanceScriptMaxHeapGrowth {
-+					overBudget = 0
-+					continue
-+				}
-+				if overBudget++; overBudget >= 2 {
-+					rt.vm.Interrupt("balance script exceeded its memory budget")
-+					return
-+				}
-+			}
-+		}
-+	}()
-+
-+	return func() { close(stop) }
-+}
-+
-+func (rt *balanceScriptRuntime) setRawState(encoded string) {
++func (rt *balanceScriptRuntime) setRawState(realm *moejs.Realm, encoded string) (moejs.Value, error) {
 +	if len(encoded) > balanceScriptMaxStateLen {
-+		panic(rt.vm.NewTypeError("balance script state exceeds %d bytes", balanceScriptMaxStateLen))
++		return moejs.Undefined(), realm.TypeError("balance script state exceeds %d bytes", balanceScriptMaxStateLen)
 +	}
 +	rt.state = encoded
 +	rt.hasState = true
++	return moejs.Undefined(), nil
 +}
 +
 +// balanceFetchOptions is the normalized argument of newapi.fetch().
@@ -597,61 +475,68 @@ index 000000000..01115170f
 +	body    string
 +}
 +
-+func (rt *balanceScriptRuntime) fetch(call goja.FunctionCall) goja.Value {
-+	options, err := rt.parseFetchOptions(call.Argument(0))
++func (rt *balanceScriptRuntime) fetch(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
++	options, err := rt.parseFetchOptions(moejs.Arg(args, 0))
 +	if err != nil {
-+		panic(rt.vm.NewTypeError("newapi.fetch(): %s", err))
++		return moejs.Undefined(), realm.TypeError("newapi.fetch(): %s", err)
 +	}
 +
 +	if rt.fetches >= balanceScriptMaxFetches {
-+		panic(rt.vm.NewTypeError("newapi.fetch() called more than %d times", balanceScriptMaxFetches))
++		return moejs.Undefined(), realm.TypeError("newapi.fetch() called more than %d times", balanceScriptMaxFetches)
 +	}
 +	rt.fetches++
 +
 +	status, headers, body, err := rt.doFetch(options)
 +	if err != nil {
-+		panic(rt.vm.NewTypeError("newapi.fetch(): %s", err))
++		return moejs.Undefined(), realm.TypeError("newapi.fetch(): %s", err)
 +	}
 +
-+	result := rt.vm.NewObject()
-+	_ = result.Set("status", status)
-+	_ = result.Set("headers", headers)
-+	_ = result.Set("body", body)
-+	return result
++	return rt.vm.FromGo(map[string]any{
++		"status":  status,
++		"headers": headers,
++		"body":    body,
++	})
 +}
 +
-+func (rt *balanceScriptRuntime) parseFetchOptions(value goja.Value) (*balanceFetchOptions, error) {
++func (rt *balanceScriptRuntime) parseFetchOptions(value moejs.Value) (*balanceFetchOptions, error) {
 +	options := &balanceFetchOptions{method: http.MethodGet, headers: map[string]string{}}
 +
-+	if stringValue, ok := value.Export().(string); ok {
-+		options.url = stringValue
-+	} else if object, ok := value.(*goja.Object); ok {
-+		exported, _ := object.Export().(map[string]any)
-+		if exported == nil {
-+			return nil, fmt.Errorf("options must be an object or a URL string")
-+		}
-+		if raw, present := exported["url"]; present {
-+			options.url = toString(raw)
-+		}
-+		if raw, present := exported["method"]; present {
-+			options.method = strings.ToUpper(toString(raw))
-+		}
-+		if raw, present := exported["body"]; present {
-+			options.body = toString(raw)
-+		}
-+		if raw, present := exported["headers"]; present {
-+			headers, ok := raw.(map[string]any)
-+			if !ok {
-+				return nil, fmt.Errorf("headers must be an object")
-+			}
-+			for name, header := range headers {
-+				options.headers[name] = toString(header)
-+			}
-+		}
-+	} else {
-+		return nil, fmt.Errorf("options must be an object or a URL string")
++	if value.IsString() {
++		options.url = value.AsString().GoString()
++		return requireFetchURL(options)
 +	}
 +
++	exported, err := rt.vm.ToGo(value)
++	if err != nil {
++		return nil, fmt.Errorf("options must be an object or a URL string")
++	}
++	object, ok := exported.(map[string]any)
++	if !ok {
++		return nil, fmt.Errorf("options must be an object or a URL string")
++	}
++	if raw, present := object["url"]; present {
++		options.url = toString(raw)
++	}
++	if raw, present := object["method"]; present {
++		options.method = strings.ToUpper(toString(raw))
++	}
++	if raw, present := object["body"]; present {
++		options.body = toString(raw)
++	}
++	if raw, present := object["headers"]; present {
++		headers, ok := raw.(map[string]any)
++		if !ok {
++			return nil, fmt.Errorf("headers must be an object")
++		}
++		for name, header := range headers {
++			options.headers[name] = toString(header)
++		}
++	}
++
++	return requireFetchURL(options)
++}
++
++func requireFetchURL(options *balanceFetchOptions) (*balanceFetchOptions, error) {
 +	if strings.TrimSpace(options.url) == "" {
 +		return nil, fmt.Errorf("url is required")
 +	}
@@ -788,7 +673,7 @@ index 000000000..01115170f
 +	return scheme + "://" + net.JoinHostPort(host, port)
 +}
 +
-+// toString converts an exported goja value into a string without producing
++// toString converts an exported JavaScript value into a string without producing
 +// JS-style "[object Object]" noise for nil.
 +func toString(value any) string {
 +	if value == nil {
@@ -800,7 +685,7 @@ index 000000000..01115170f
 +	return fmt.Sprint(value)
 +}
 diff --git a/model/channel.go b/model/channel.go
-index f40b0c142..03007e5ea 100644
+index c15f10675..65784f42d 100644
 --- a/model/channel.go
 +++ b/model/channel.go
 @@ -41,6 +41,7 @@ type Channel struct {
@@ -825,10 +710,10 @@ index f40b0c142..03007e5ea 100644
  	var err error
  	err = DB.Delete(channel).Error
 diff --git a/relaykit/dto/channel_settings.go b/relaykit/dto/channel_settings.go
-index 74461244d..7687c8fa4 100644
+index bb98a0863..69a7ed60b 100644
 --- a/relaykit/dto/channel_settings.go
 +++ b/relaykit/dto/channel_settings.go
-@@ -114,6 +114,8 @@ const (
+@@ -118,6 +118,8 @@ const (
  )
  
  type ChannelOtherSettings struct {
@@ -838,10 +723,10 @@ index 74461244d..7687c8fa4 100644
  	VertexKeyType                         VertexKeyType         `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
  	VertexProjectID                       string                `json:"vertex_project_id,omitempty"`  // 仅当 vertex_key_type=api_key 时使用；JSON 模式下从 service account 解析
 diff --git a/web/src/features/channels/components/__tests__/channel-configuration.test.tsx b/web/src/features/channels/components/__tests__/channel-configuration.test.tsx
-index ad1ad1596..7c0e1c9f4 100644
+index aa20fd106..c6133e83e 100644
 --- a/web/src/features/channels/components/__tests__/channel-configuration.test.tsx
 +++ b/web/src/features/channels/components/__tests__/channel-configuration.test.tsx
-@@ -1424,7 +1424,7 @@ test('editing opens the shared configuration and omits an unchanged key on updat
+@@ -1473,7 +1473,7 @@ test('editing opens the shared configuration and omits an unchanged key on updat
    expect(await screen.findByDisplayValue('Existing channel')).toBeVisible()
    expect(screen.queryByLabelText('Type *')).not.toBeInTheDocument()
    expect(screen.getByRole('button', { name: 'Change provider' })).toBeVisible()
@@ -850,7 +735,7 @@ index ad1ad1596..7c0e1c9f4 100644
    expect(
      screen.getByRole('tab', { name: /Connection & Models/ })
    ).toHaveAccessibleName(/Ready/)
-@@ -1442,6 +1442,32 @@ test('editing opens the shared configuration and omits an unchanged key on updat
+@@ -1491,6 +1491,32 @@ test('editing opens the shared configuration and omits an unchanged key on updat
    expect(put.mock.calls[0]?.[1]).not.toHaveProperty('key')
  })
  
@@ -1007,10 +892,10 @@ index 12afba01b..808fd631f 100644
          value='routing'
          keepMounted
 diff --git a/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx b/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
-index 1cb66ac7d..c2f73a3b6 100644
+index 6c74caaf6..5f7728a81 100644
 --- a/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
 +++ b/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
-@@ -250,6 +250,7 @@ import { PluginCredentialPanel } from './plugin-credential-panel'
+@@ -251,6 +251,7 @@ import { PluginCredentialPanel } from './plugin-credential-panel'
  import {
    ChannelApiAccessSection,
    ChannelAuthSection,
@@ -1018,7 +903,7 @@ index 1cb66ac7d..c2f73a3b6 100644
    ChannelBasicSection,
    ChannelEditorLoadingState,
    ChannelModelsSection,
-@@ -4992,6 +4993,9 @@ export function ChannelMutateDrawer({
+@@ -4996,6 +4997,9 @@ export function ChannelMutateDrawer({
            </>
          }
          models={modelsSection}
@@ -1288,10 +1173,10 @@ index d044a45d8..ed9a44af4 100644
      request: 'idle',
      other: 'idle',
 diff --git a/web/src/features/channels/lib/channel-form.ts b/web/src/features/channels/lib/channel-form.ts
-index 8e370dddeddf6a034387c18bd4893b0cf2af7dd2..00b1aeec84c3ca41b77ba05814a83a39e9d73f2f 100644
+index 69ae40871..191217713 100644
 --- a/web/src/features/channels/lib/channel-form.ts
 +++ b/web/src/features/channels/lib/channel-form.ts
-@@ -307,6 +307,7 @@ export const channelFormSchema = z
+@@ -308,6 +308,7 @@ export const channelFormSchema = z
        .record(z.string(), z.unknown())
        .nullable()
        .optional(),
@@ -1299,7 +1184,7 @@ index 8e370dddeddf6a034387c18bd4893b0cf2af7dd2..00b1aeec84c3ca41b77ba05814a83a39
    })
    .superRefine((data, ctx) => {
      if (
-@@ -506,6 +507,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
+@@ -508,6 +509,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
    plugin_config: {},
    plugin_routes: {},
    plugin_config_draft: null,
@@ -1307,7 +1192,7 @@ index 8e370dddeddf6a034387c18bd4893b0cf2af7dd2..00b1aeec84c3ca41b77ba05814a83a39
  }
  
  // ============================================================================
-@@ -591,6 +593,7 @@ export function transformChannelToFormDefaults(
+@@ -595,6 +597,7 @@ export function transformChannelToFormDefaults(
    let advancedCustom = ''
    let pluginConfig: Record<string, unknown> = {}
    let pluginRoutes: Record<string, boolean> = {}
@@ -1315,7 +1200,7 @@ index 8e370dddeddf6a034387c18bd4893b0cf2af7dd2..00b1aeec84c3ca41b77ba05814a83a39
  
    if (channel.settings) {
      try {
-@@ -634,6 +637,7 @@ export function transformChannelToFormDefaults(
+@@ -638,6 +641,7 @@ export function transformChannelToFormDefaults(
            )
          )
        }
@@ -1323,7 +1208,7 @@ index 8e370dddeddf6a034387c18bd4893b0cf2af7dd2..00b1aeec84c3ca41b77ba05814a83a39
      } catch (error) {
        // eslint-disable-next-line no-console
        console.error('Failed to parse channel settings:', error)
-@@ -692,6 +696,7 @@ export function transformChannelToFormDefaults(
+@@ -696,6 +700,7 @@ export function transformChannelToFormDefaults(
      plugin_config: pluginConfig,
      plugin_routes: pluginRoutes,
      plugin_config_draft: null,
@@ -1331,7 +1216,7 @@ index 8e370dddeddf6a034387c18bd4893b0cf2af7dd2..00b1aeec84c3ca41b77ba05814a83a39
    }
  }
  
-@@ -918,6 +923,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
+@@ -925,6 +930,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
      delete settingsObj.plugin_routes
    }
  
@@ -1346,10 +1231,10 @@ index 8e370dddeddf6a034387c18bd4893b0cf2af7dd2..00b1aeec84c3ca41b77ba05814a83a39
  }
  
 diff --git a/web/src/features/channels/types.ts b/web/src/features/channels/types.ts
-index a2c0ee818..a9e7cdafe 100644
+index 82ee508da..9c255224e 100644
 --- a/web/src/features/channels/types.ts
 +++ b/web/src/features/channels/types.ts
-@@ -151,6 +151,7 @@ export interface ChannelOtherSettings {
+@@ -152,6 +152,7 @@ export interface ChannelOtherSettings {
    advanced_custom?: AdvancedCustomConfig
    /** The values of the bound plugin's channel settings (type 61). */
    plugin_config?: Record<string, unknown>
