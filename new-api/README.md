@@ -35,6 +35,14 @@ The date describes the source commit, not when the image was built. A runtime
   using. Its sign-in endpoints answer like a stock instance whose provider is not
   configured, so nothing reveals that another address exists. See "Secondary
   domain" below.
+- `channel-archive`: pure frontend channel archiving. A channel whose name
+  contains `.archived` and is manually disabled is treated as archived and
+  hidden from the channel list by default, with a top-right toolbar toggle
+  (persisted in localStorage) to show archived channels. Row and bulk actions
+  append or remove the `.archived` name marker and disable or enable the
+  channel; the "Delete All Disabled" confirmation warns that archived channels
+  are included. Backend data, pagination counts, tag-mode batch actions and
+  channel routing are unchanged; the backend sees ordinary channels.
 
 Protocol conversion and model configuration use the upstream implementation.
 The legacy `classic-build` script remains on disk but is not used by this workflow.

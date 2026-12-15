@@ -114,6 +114,11 @@ jobs:
           source scripts/common.sh
           apply_patch billing-header-filter new-api-src
 
+      - name: Archive channels in the web console
+        run: |
+          source scripts/common.sh
+          apply_patch channel-archive new-api-src
+
       - name: Apply server-side privacy masking patches
         run: |
           source scripts/common.sh
@@ -158,6 +163,8 @@ jobs:
           test -f new-api-src/web/src/features/task-plugins/components/privacy-model-settings.tsx && echo "privacy-masking: model settings UI OK" || { echo "privacy-masking: model settings UI MISSING"; exit 1; }
           grep -q 'AstrLink Guard' new-api-src/plugins/tasks/request-mask/plugin.js && echo "privacy-masking: model config OK" || { echo "privacy-masking: model config MISSING"; exit 1; }
           grep -q "'/dashboard/privacy'" new-api-src/web/src/hooks/use-sidebar-data.ts && echo "privacy-masking: admin sidebar entry OK" || { echo "privacy-masking: admin sidebar entry MISSING"; exit 1; }
+          grep -q 'isArchivedChannel' new-api-src/web/src/features/channels/lib/channel-utils.ts && echo "channel-archive: channel utils OK" || { echo "channel-archive: channel utils MISSING"; exit 1; }
+          grep -qF '"Archive selected channels": "Archive selected channels"' new-api-src/web/src/i18n/locales/en.json && echo "channel-archive: locale keys OK" || { echo "channel-archive: locale keys MISSING"; exit 1; }
 
       - name: Login to GHCR
         uses: docker/login-action@v4
