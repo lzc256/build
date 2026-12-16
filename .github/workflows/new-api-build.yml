@@ -163,8 +163,7 @@ jobs:
           test -f new-api-src/web/src/features/task-plugins/components/privacy-model-settings.tsx && echo "privacy-masking: model settings UI OK" || { echo "privacy-masking: model settings UI MISSING"; exit 1; }
           grep -q 'AstrLink Guard' new-api-src/plugins/tasks/request-mask/plugin.js && echo "privacy-masking: model config OK" || { echo "privacy-masking: model config MISSING"; exit 1; }
           grep -q "'/dashboard/privacy'" new-api-src/web/src/hooks/use-sidebar-data.ts && echo "privacy-masking: admin sidebar entry OK" || { echo "privacy-masking: admin sidebar entry MISSING"; exit 1; }
-          grep -q 'isArchivedChannel' new-api-src/web/src/features/channels/lib/channel-utils.ts && echo "channel-archive: channel utils OK" || { echo "channel-archive: channel utils MISSING"; exit 1; }
-          grep -qF '"Archive selected channels": "Archive selected channels"' new-api-src/web/src/i18n/locales/en.json && echo "channel-archive: locale keys OK" || { echo "channel-archive: locale keys MISSING"; exit 1; }
+          test -f new-api-src/web/src/features/channels/channel-archive.tsx && grep -q 'ChannelArchiveToggle' new-api-src/web/src/features/channels/components/channels-table.tsx && grep -q 'ChannelArchiveMenuItem' new-api-src/web/src/features/channels/components/data-table-row-actions.tsx && grep -q 'ChannelArchiveBulkActions' new-api-src/web/src/features/channels/components/data-table-bulk-actions.tsx && echo "channel-archive: module and hooks OK" || { echo "channel-archive: module or hooks MISSING"; exit 1; }
 
       - name: Login to GHCR
         uses: docker/login-action@v4
