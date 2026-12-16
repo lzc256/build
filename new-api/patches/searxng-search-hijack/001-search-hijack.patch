@@ -1,0 +1,1744 @@
+diff --git a/relay/claude_handler.go b/relay/claude_handler.go
+index 7e25e49..c214de8 100644
+--- a/relay/claude_handler.go
++++ b/relay/claude_handler.go
+@@ -12,6 +12,7 @@ import (
+ 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+ 	"github.com/QuantumNous/new-api/relay/helper"
+ 	"github.com/QuantumNous/new-api/relay/requestplugin"
++	"github.com/QuantumNous/new-api/relay/searchhijack"
+ 	"github.com/QuantumNous/new-api/relaykit/dto"
+ 	"github.com/QuantumNous/new-api/relaykit/types"
+ 	"github.com/QuantumNous/new-api/service"
+@@ -43,6 +44,16 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
+ 		return newConvertRequestFailedError(c, info, err)
+ 	}
+ 
++	// A native web-search tool answered from SearXNG instead of the vendor's
++	// server-side search. Requests without such a tool keep the relay path.
++	if handled, hijackUsage, hijackErr := searchhijack.TryClaude(c, info, request); handled {
++		if hijackErr != nil {
++			return hijackErr
++		}
++		service.PostTextConsumeQuota(c, info, hijackUsage, nil)
++		return nil
++	}
++
+ 	adaptor := GetAdaptor(info.ApiType)
+ 	if adaptor == nil {
+ 		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
+diff --git a/relay/responses_handler.go b/relay/responses_handler.go
+index b904de0..b510a83 100644
+--- a/relay/responses_handler.go
++++ b/relay/responses_handler.go
+@@ -46,6 +46,16 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
+ 		)
+ 	}
+ 
++	// A hosted web search answered from SearXNG instead of the vendor's
++	// server-side search. Requests without such a tool keep the relay path.
++	if handled, hijackUsage, hijackErr := hijackResponsesSearch(c, info, responsesReq); handled {
++		if hijackErr != nil {
++			return hijackErr
++		}
++		ConsumeResponsesQuota(c, info, hijackUsage)
++		return nil
++	}
++
+ 	adaptor, requestBody, closer, apiErr := PrepareResponsesRequest(c, info, responsesReq)
+ 	if apiErr != nil {
+ 		return apiErr
+diff --git a/relay/responses_hijack.go b/relay/responses_hijack.go
+new file mode 100644
+index 0000000..b3bb69a
+--- /dev/null
++++ b/relay/responses_hijack.go
+@@ -0,0 +1,232 @@
++package relay
++
++import (
++	"bytes"
++	"fmt"
++	"io"
++	"net/http"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	relayconstant "github.com/QuantumNous/new-api/relay/constant"
++	"github.com/QuantumNous/new-api/relay/searchhijack"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/QuantumNous/new-api/service"
++
++	"github.com/gin-gonic/gin"
++)
++
++// maxResponsesSearchRounds bounds how many model calls one client request may
++// cost while answering its web searches.
++const maxResponsesSearchRounds = 8
++
++// hijackResponsesSearch answers a Responses request that declares the hosted
++// web search from SearXNG.
++//
++// The hosted tool runs server-side, so it is swapped for a plain function tool
++// the relay can answer: each round asks the model, runs the searches it asked
++// for against SearXNG, feeds the hits back as function_call_output items, and
++// repeats until the model answers. The last answer goes to the client as it
++// came, streamed if the client asked for a stream.
++//
++// handled is false when the request has to take the ordinary relay path.
++func hijackResponsesSearch(c *gin.Context, info *relaycommon.RelayInfo, request *dto.OpenAIResponsesRequest) (bool, *dto.Usage, *types.NewAPIError) {
++	if c == nil || info == nil || request == nil {
++		return false, nil, nil
++	}
++	// ChannelMeta is filled per attempt, and the ordinary path fills it inside
++	// PrepareResponsesRequest, which runs only after this check.
++	info.InitChannelMeta(c)
++	// Only a channel that speaks the OpenAI Responses API keeps the payload
++	// shaped so the relay can splice its own input items in.
++	if info.ApiType != constant.APITypeOpenAI || info.RelayMode != relayconstant.RelayModeResponses {
++		return false, nil, nil
++	}
++	path := ""
++	if c.Request != nil && c.Request.URL != nil {
++		path = c.Request.URL.Path
++	}
++	model := info.OriginModelName
++	if model == "" {
++		model = request.Model
++	}
++	if !searchhijack.Enabled(model, path) {
++		return false, nil, nil
++	}
++	tools, hasSearch := searchhijack.RewriteResponsesWebSearchTools(request.Tools)
++	if !hasSearch {
++		return false, nil, nil
++	}
++	var inputItems []any
++	if err := common.Unmarshal(request.Input, &inputItems); err != nil || len(inputItems) == 0 {
++		return false, nil, nil
++	}
++
++	probe, copyErr := common.DeepCopy(request)
++	if copyErr != nil {
++		return false, nil, nil
++	}
++	clientStream := probe.Stream != nil && *probe.Stream
++	probe.Stream = nil
++	probe.StreamOptions = nil
++	probe.Tools = tools
++	probe.ToolChoice = searchhijack.RewriteResponsesWebSearchToolChoice(request.ToolChoice)
++
++	adaptor, body, closer, prepareErr := PrepareResponsesRequest(c, info, probe)
++	if prepareErr != nil {
++		return false, nil, nil
++	}
++	defer closer.Close()
++
++	preparedBytes, readErr := io.ReadAll(body)
++	if readErr != nil {
++		return true, nil, types.NewError(readErr, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
++	}
++	var payload map[string]any
++	if err := common.Unmarshal(preparedBytes, &payload); err != nil {
++		return true, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
++	}
++	if _, ok := payload["input"].([]any); !ok {
++		return true, nil, types.NewError(fmt.Errorf("hijacked search needs an input array"), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
++	}
++
++	ctx := c.Request.Context()
++	statusCodeMapping := c.GetString("status_code_mapping")
++	totalUsage := &dto.Usage{}
++	totalUsageMap := map[string]any{}
++	// The probe rounds are plain JSON requests: keep the upstream call from
++	// setting stream headers or starting a keepalive for them.
++	info.IsStream = false
++
++	for round := 1; ; round++ {
++		roundBody, marshalErr := common.Marshal(payload)
++		if marshalErr != nil {
++			return true, nil, types.NewError(marshalErr, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
++		}
++		response, doErr := adaptor.DoRequest(c, info, bytes.NewReader(roundBody))
++		if doErr != nil {
++			return true, nil, types.NewOpenAIError(doErr, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
++		}
++		httpResponse, ok := response.(*http.Response)
++		if !ok || httpResponse == nil {
++			return true, nil, types.NewError(fmt.Errorf("invalid upstream response"), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
++		}
++		if httpResponse.StatusCode != http.StatusOK {
++			newAPIError := service.RelayErrorHandler(ctx, httpResponse, false)
++			service.ResetStatusCode(newAPIError, statusCodeMapping)
++			return true, nil, newAPIError
++		}
++		rawBody, bodyErr := io.ReadAll(httpResponse.Body)
++		httpResponse.Body.Close()
++		if bodyErr != nil {
++			return true, nil, types.NewOpenAIError(bodyErr, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
++		}
++		var responseMap map[string]any
++		if err := common.Unmarshal(rawBody, &responseMap); err != nil {
++			return true, nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
++		}
++		var parsed dto.OpenAIResponsesResponse
++		if err := common.Unmarshal(rawBody, &parsed); err == nil {
++			if oaiError := parsed.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
++				return true, nil, types.WithOpenAIError(*oaiError, httpResponse.StatusCode)
++			}
++			addSearchRoundUsage(totalUsage, parsed.Usage)
++		}
++		addResponsesUsageMap(totalUsageMap, responseMap["usage"])
++
++		output, _ := responseMap["output"].([]any)
++		calls := searchhijack.ResponsesWebSearchCalls(output)
++		if len(calls) == 0 {
++			if len(totalUsageMap) > 0 {
++				responseMap["usage"] = totalUsageMap
++			}
++			info.IsStream = clientStream
++			if writeErr := searchhijack.WriteResponsesAnswer(c, clientStream, responseMap); writeErr != nil {
++				return true, nil, types.NewErrorWithStatusCode(writeErr, types.ErrorCodeBadResponse, http.StatusInternalServerError)
++			}
++			return true, totalUsage, nil
++		}
++		if round >= maxResponsesSearchRounds {
++			// Out of rounds: take the search tool away so the next answer is
++			// the model's last word on the matter.
++			searchhijack.RemoveResponsesWebSearchFunction(payload)
++			continue
++		}
++
++		// The model's own items join the conversation so it keeps its
++		// reasoning; the search calls get their hits, the rest a deferral.
++		inputItems = append(inputItems, output...)
++		for _, call := range searchhijack.ResponsesOtherFunctionCalls(output) {
++			inputItems = append(inputItems, searchhijack.ResponsesDeferredOutput(call.CallID, call.Query))
++		}
++		for _, call := range calls {
++			results, searchErr := searchhijack.Search(ctx, call.Query)
++			inputItems = append(inputItems, searchhijack.ResponsesSearchOutput(call.CallID, call.Query, results, searchErr))
++		}
++		payload["input"] = inputItems
++	}
++}
++
++// addSearchRoundUsage adds the tokens of one probe round to the request total.
++func addSearchRoundUsage(total *dto.Usage, responsesUsage *dto.Usage) {
++	if responsesUsage == nil {
++		return
++	}
++	round := &dto.Usage{}
++	service.ApplyResponsesUsage(round, responsesUsage)
++	total.PromptTokens += round.PromptTokens
++	total.CompletionTokens += round.CompletionTokens
++	total.TotalTokens += round.TotalTokens
++	total.PromptCacheHitTokens += round.PromptCacheHitTokens
++	total.PromptTokensDetails.CachedTokens += round.PromptTokensDetails.CachedTokens
++	total.CompletionTokenDetails.ReasoningTokens += round.CompletionTokenDetails.ReasoningTokens
++	total.CompletionTokenDetails.TextTokens += round.CompletionTokenDetails.TextTokens
++}
++
++// addResponsesUsageMap sums the usage object the client will see.
++func addResponsesUsageMap(accumulator map[string]any, usage any) {
++	incoming, ok := usage.(map[string]any)
++	if !ok {
++		return
++	}
++	for _, key := range []string{"input_tokens", "output_tokens", "total_tokens"} {
++		addNumberToMap(accumulator, key, incoming[key])
++	}
++	for _, detailsKey := range []string{"input_tokens_details", "output_tokens_details"} {
++		incomingDetails, ok := incoming[detailsKey].(map[string]any)
++		if !ok {
++			continue
++		}
++		details, ok := accumulator[detailsKey].(map[string]any)
++		if !ok {
++			details = map[string]any{}
++			accumulator[detailsKey] = details
++		}
++		for key, value := range incomingDetails {
++			addNumberToMap(details, key, value)
++		}
++	}
++}
++
++func addNumberToMap(target map[string]any, key string, value any) {
++	number, ok := numberValue(value)
++	if !ok {
++		return
++	}
++	previous, _ := numberValue(target[key])
++	target[key] = previous + number
++}
++
++func numberValue(value any) (float64, bool) {
++	switch number := value.(type) {
++	case float64:
++		return number, true
++	case int:
++		return float64(number), true
++	case int64:
++		return float64(number), true
++	}
++	return 0, false
++}
+diff --git a/relay/responses_hijack_test.go b/relay/responses_hijack_test.go
+new file mode 100644
+index 0000000..86183e0
+--- /dev/null
++++ b/relay/responses_hijack_test.go
+@@ -0,0 +1,170 @@
++package relay
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++	"github.com/QuantumNous/new-api/setting/operation_setting"
++
++	"github.com/gin-gonic/gin"
++)
++
++// TestHijackResponsesSearchLoop walks one Responses request through both
++// upstream rounds and the SearXNG lookup in between.
++func TestHijackResponsesSearchLoop(t *testing.T) {
++	var searxngQueries []string
++	searxng := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		searxngQueries = append(searxngQueries, r.URL.Query().Get("q"))
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(map[string]any{
++			"results": []map[string]any{
++				{
++					"title":   "The Rust Book",
++					"url":     "https://doc.rust-lang.org/book/",
++					"content": "Async chapter",
++				},
++			},
++		})
++	}))
++	defer searxng.Close()
++
++	setting := operation_setting.GetSearchHijackSetting()
++	saved := *setting
++	setting.Enabled = true
++	setting.SearxngURL = searxng.URL
++	setting.MaxResults = 4
++	defer func() { *setting = saved }()
++
++	var upstreamBodies []map[string]any
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		raw, _ := io.ReadAll(r.Body)
++		var body map[string]any
++		_ = common.Unmarshal(raw, &body)
++		upstreamBodies = append(upstreamBodies, body)
++
++		w.Header().Set("Content-Type", "application/json")
++		if len(upstreamBodies) == 1 {
++			_ = json.NewEncoder(w).Encode(map[string]any{
++				"id": "resp_1", "object": "response", "status": "completed", "model": "gpt-5",
++				"output": []any{map[string]any{
++					"type": "function_call", "id": "fc_1", "call_id": "call_1",
++					"name": "web_search", "arguments": `{"query":"rust async book"}`,
++				}},
++				"usage": map[string]any{"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
++			})
++			return
++		}
++		_ = json.NewEncoder(w).Encode(map[string]any{
++			"id": "resp_2", "object": "response", "status": "completed", "model": "gpt-5",
++			"output": []any{map[string]any{
++				"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
++				"content": []any{map[string]any{
++					"type": "output_text", "text": "The Rust Book has an async chapter.",
++				}},
++			}},
++			"usage": map[string]any{"input_tokens": 20, "output_tokens": 7, "total_tokens": 27},
++		})
++	}))
++	defer upstream.Close()
++
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	requestBody := `{"model":"gpt-5","stream":true,"tools":[{"type":"web_search"}],` +
++		`"input":[{"role":"user","content":"how does rust async work?"}]}`
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(requestBody))
++	c.Request.Header.Set("Content-Type", "application/json")
++
++	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
++	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
++	common.SetContextKey(c, constant.ContextKeyChannelKey, "test-key")
++	common.SetContextKey(c, constant.ContextKeyChannelId, 1)
++	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-5")
++
++	var request dto.OpenAIResponsesRequest
++	if err := common.Unmarshal([]byte(requestBody), &request); err != nil {
++		t.Fatalf("request: %v", err)
++	}
++	info := relaycommon.GenRelayInfoResponses(c, &request)
++
++	handled, usage, apiErr := hijackResponsesSearch(c, info, &request)
++	if !handled {
++		t.Fatal("the request was not hijacked")
++	}
++	if apiErr != nil {
++		t.Fatalf("hijack error: %v", apiErr)
++	}
++
++	if len(upstreamBodies) != 2 {
++		t.Fatalf("expected two model rounds, got %d", len(upstreamBodies))
++	}
++	if len(searxngQueries) != 1 || searxngQueries[0] != "rust async book" {
++		t.Fatalf("searxng queries = %#v", searxngQueries)
++	}
++
++	firstTools := upstreamBodies[0]["tools"].([]any)
++	firstTool := firstTools[0].(map[string]any)
++	if firstTool["type"] != "function" || firstTool["name"] != "web_search" {
++		t.Fatalf("hosted search must be a function tool, got %#v", firstTool)
++	}
++	if _, streamed := upstreamBodies[0]["stream"]; streamed {
++		t.Fatalf("probe rounds must not stream: %#v", upstreamBodies[0]["stream"])
++	}
++
++	secondInput := upstreamBodies[1]["input"].([]any)
++	if len(secondInput) != 3 {
++		t.Fatalf("expected the user turn, the call and its output, got %#v", secondInput)
++	}
++	callOutput := secondInput[2].(map[string]any)
++	if callOutput["type"] != "function_call_output" || callOutput["call_id"] != "call_1" {
++		t.Fatalf("call output = %#v", callOutput)
++	}
++	if text, _ := callOutput["output"].(string); !strings.Contains(text, "doc.rust-lang.org") {
++		t.Fatalf("the search hits were not fed back: %s", text)
++	}
++
++	if usage.PromptTokens != 30 || usage.CompletionTokens != 12 || usage.TotalTokens != 42 {
++		t.Fatalf("usage = %#v", usage)
++	}
++
++	body := recorder.Body.String()
++	if !strings.Contains(body, "The Rust Book has an async chapter.") {
++		t.Fatalf("the answer was not streamed:\n%s", body)
++	}
++	if !strings.Contains(body, "event: response.completed\n") {
++		t.Fatalf("the stream was not terminated:\n%s", body)
++	}
++	// The client sees the summed usage of both rounds.
++	if !strings.Contains(body, `"total_tokens":42`) {
++		t.Fatalf("the streamed usage was not summed:\n%s", body)
++	}
++}
++
++// TestHijackResponsesSearchSkipsHostedlessRequests keeps a request that
++// declares no hosted search on the ordinary relay path.
++func TestHijackResponsesSearchSkipsOrdinaryRequests(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++	requestBody := `{"model":"gpt-5","input":[{"role":"user","content":"hi"}]}`
++	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(requestBody))
++	c.Request.Header.Set("Content-Type", "application/json")
++
++	var request dto.OpenAIResponsesRequest
++	if err := common.Unmarshal([]byte(requestBody), &request); err != nil {
++		t.Fatalf("request: %v", err)
++	}
++	info := relaycommon.GenRelayInfoResponses(c, &request)
++
++	if handled, _, apiErr := hijackResponsesSearch(c, info, &request); handled || apiErr != nil {
++		t.Fatalf("a request without hosted search must not be hijacked (handled=%v err=%v)", handled, apiErr)
++	}
++}
+diff --git a/relay/searchhijack/claude.go b/relay/searchhijack/claude.go
+new file mode 100644
+index 0000000..394b43a
+--- /dev/null
++++ b/relay/searchhijack/claude.go
+@@ -0,0 +1,366 @@
++package searchhijack
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"net/http"
++	"strings"
++
++	"github.com/QuantumNous/new-api/common"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/QuantumNous/new-api/setting/operation_setting"
++
++	"github.com/gin-gonic/gin"
++)
++
++// claudeNestedSearchPrompt is the user message Claude Code puts on its own
++// web-search request ("Perform a web search for the query: <query>"). The
++// query therefore exists in the request body, so the answer can be built
++// without any model call.
++const claudeNestedSearchPrompt = "Perform a web search for the query:"
++
++// TryClaude answers a Claude Messages request whose tools declare a
++// server-side web search. handled is false when the request has to take the
++// ordinary relay path.
++//
++// When handled is true and the error is nil, the response is written and the
++// caller settles billing with the returned usage.
++func TryClaude(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (handled bool, usage *dto.Usage, newAPIError *types.NewAPIError) {
++	if c == nil || request == nil || info == nil {
++		return false, nil, nil
++	}
++	path := ""
++	if c.Request != nil && c.Request.URL != nil {
++		path = c.Request.URL.Path
++	}
++	model := info.OriginModelName
++	if model == "" {
++		model = request.Model
++	}
++	if !Enabled(model, path) {
++		return false, nil, nil
++	}
++	if !hasClaudeServerSearchTool(request.Tools) {
++		return false, nil, nil
++	}
++	query := claudeNestedSearchQuery(request)
++	if query == "" {
++		// A search tool on an ordinary conversation: the query does not exist
++		// yet, so only the model can produce it.
++		return false, nil, nil
++	}
++
++	results, err := Search(c.Request.Context(), query)
++	if err != nil {
++		return true, nil, types.NewErrorWithStatusCode(err, types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
++	}
++	setting := operation_setting.GetSearchHijackSetting()
++	if setting.MaxResults > 0 && len(results) > setting.MaxResults {
++		results = results[:setting.MaxResults]
++	}
++
++	responseModel := info.UpstreamModelName
++	if responseModel == "" {
++		responseModel = request.Model
++	}
++	toolUseID := newID("srvtoolu_")
++	messageID := newID("msg_")
++
++	// One search was answered from SearXNG: bill it as a web search only on a
++	// channel that prices one.
++	if setting.BillSearches && info.WebSearchBillingKey != "" {
++		info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
++	}
++
++	if request.Stream != nil && *request.Stream {
++		if writeErr := writeClaudeStream(c, messageID, responseModel, toolUseID, query, results, setting.IncludeText); writeErr != nil {
++			return true, nil, types.NewErrorWithStatusCode(writeErr, types.ErrorCodeBadResponse, http.StatusInternalServerError)
++		}
++	} else {
++		c.JSON(http.StatusOK, claudeMessage(messageID, responseModel, toolUseID, query, results, setting.IncludeText))
++	}
++	return true, &dto.Usage{}, nil
++}
++
++// hasClaudeServerSearchTool reports whether the request declares a native
++// Anthropic search tool, such as {"type":"web_search_20250305"}.
++func hasClaudeServerSearchTool(tools any) bool {
++	switch value := tools.(type) {
++	case []any:
++		for _, item := range value {
++			switch tool := item.(type) {
++			case map[string]any:
++				if toolType, _ := tool["type"].(string); strings.HasPrefix(toolType, "web_search") {
++					return true
++				}
++			case dto.ClaudeWebSearchTool:
++				return true
++			case *dto.ClaudeWebSearchTool:
++				if tool != nil {
++					return true
++				}
++			}
++		}
++	case []dto.ClaudeWebSearchTool:
++		return len(value) > 0
++	case dto.ClaudeWebSearchTool:
++		return true
++	}
++	return false
++}
++
++// claudeNestedSearchQuery reads the query Claude Code already put in the
++// request body.
++func claudeNestedSearchQuery(request *dto.ClaudeRequest) string {
++	for index := len(request.Messages) - 1; index >= 0; index-- {
++		message := request.Messages[index]
++		if message.Role != "user" {
++			continue
++		}
++		text := claudeContentText(message.Content)
++		position := strings.Index(text, claudeNestedSearchPrompt)
++		if position < 0 {
++			continue
++		}
++		query := strings.TrimSpace(text[position+len(claudeNestedSearchPrompt):])
++		if cut := strings.IndexByte(query, '\n'); cut >= 0 {
++			query = strings.TrimSpace(query[:cut])
++		}
++		if query != "" {
++			return query
++		}
++	}
++	return ""
++}
++
++// claudeContentText flattens a message content that may be a plain string, a
++// decoded JSON array or typed text blocks.
++func claudeContentText(content any) string {
++	switch value := content.(type) {
++	case string:
++		return value
++	case []dto.ClaudeMediaMessage:
++		var builder strings.Builder
++		for _, part := range value {
++			if part.Text != nil {
++				builder.WriteString(*part.Text)
++			}
++		}
++		return builder.String()
++	case []any:
++		var builder strings.Builder
++		for _, item := range value {
++			block, ok := item.(map[string]any)
++			if !ok {
++				continue
++			}
++			if blockType, _ := block["type"].(string); blockType != "text" {
++				continue
++			}
++			if text, ok := block["text"].(string); ok {
++				builder.WriteString(text)
++			}
++		}
++		return builder.String()
++	}
++	return ""
++}
++
++// claudeSearchResults builds the web_search_result entries. The client reads
++// title and url; encrypted_content has no meaning outside Anthropic.
++func claudeSearchResults(results []Result) []any {
++	entries := make([]any, 0, len(results))
++	for _, result := range results {
++		entries = append(entries, map[string]any{
++			"type":              "web_search_result",
++			"title":             result.Title,
++			"url":               result.URL,
++			"encrypted_content": "",
++			"page_age":          nil,
++		})
++	}
++	return entries
++}
++
++func claudeUsage(searchCount int) map[string]any {
++	return map[string]any{
++		"input_tokens":    0,
++		"output_tokens":   0,
++		"server_tool_use": map[string]any{"web_search_requests": searchCount},
++	}
++}
++
++// claudeMessage builds the non-streaming answer.
++func claudeMessage(messageID, model, toolUseID, query string, results []Result, includeText bool) map[string]any {
++	content := []any{
++		map[string]any{
++			"type":  "server_tool_use",
++			"id":    toolUseID,
++			"name":  "web_search",
++			"input": map[string]any{"query": query},
++		},
++		map[string]any{
++			"type":        "web_search_tool_result",
++			"tool_use_id": toolUseID,
++			"content":     claudeSearchResults(results),
++		},
++	}
++	if includeText {
++		content = append(content, map[string]any{"type": "text", "text": claudeSummary(query, results)})
++	}
++	return map[string]any{
++		"id":            messageID,
++		"type":          "message",
++		"role":          "assistant",
++		"model":         model,
++		"content":       content,
++		"stop_reason":   "end_turn",
++		"stop_sequence": nil,
++		"usage":         claudeUsage(1),
++	}
++}
++
++func claudeSummary(query string, results []Result) string {
++	return "Found " + itoa(len(results)) + " result(s) for \"" + query + "\"."
++}
++
++// writeClaudeStream frames the same answer as SSE. The client collects the
++// blocks and never inspects stop_reason, so the turn ends with end_turn.
++func writeClaudeStream(c *gin.Context, messageID, model, toolUseID, query string, results []Result, includeText bool) error {
++	header := c.Writer.Header()
++	header.Set("Content-Type", "text/event-stream")
++	header.Set("Cache-Control", "no-cache")
++	header.Set("Connection", "keep-alive")
++	header.Set("X-Accel-Buffering", "no")
++	c.Writer.WriteHeader(http.StatusOK)
++
++	if err := writeSSE(c, "message_start", map[string]any{
++		"type": "message_start",
++		"message": map[string]any{
++			"id":            messageID,
++			"type":          "message",
++			"role":          "assistant",
++			"model":         model,
++			"content":       []any{},
++			"stop_reason":   nil,
++			"stop_sequence": nil,
++			"usage":         claudeUsage(1),
++		},
++	}); err != nil {
++		return err
++	}
++
++	// The tool call: one server_tool_use, with its input streamed as JSON, the
++	// way Anthropic streams a server tool call.
++	if err := writeSSE(c, "content_block_start", map[string]any{
++		"type":  "content_block_start",
++		"index": 0,
++		"content_block": map[string]any{
++			"type":  "server_tool_use",
++			"id":    toolUseID,
++			"name":  "web_search",
++			"input": map[string]any{},
++		},
++	}); err != nil {
++		return err
++	}
++	if err := writeSSE(c, "content_block_delta", map[string]any{
++		"type":  "content_block_delta",
++		"index": 0,
++		"delta": map[string]any{
++			"type":         "input_json_delta",
++			"partial_json": `{"query":` + quoteJSON(query) + `}`,
++		},
++	}); err != nil {
++		return err
++	}
++	if err := writeSSE(c, "content_block_stop", map[string]any{"type": "content_block_stop", "index": 0}); err != nil {
++		return err
++	}
++
++	if err := writeSSE(c, "content_block_start", map[string]any{
++		"type":  "content_block_start",
++		"index": 1,
++		"content_block": map[string]any{
++			"type":        "web_search_tool_result",
++			"tool_use_id": toolUseID,
++			"content":     claudeSearchResults(results),
++		},
++	}); err != nil {
++		return err
++	}
++	if err := writeSSE(c, "content_block_stop", map[string]any{"type": "content_block_stop", "index": 1}); err != nil {
++		return err
++	}
++
++	if includeText {
++		if err := writeSSE(c, "content_block_start", map[string]any{
++			"type":          "content_block_start",
++			"index":         2,
++			"content_block": map[string]any{"type": "text", "text": ""},
++		}); err != nil {
++			return err
++		}
++		if err := writeSSE(c, "content_block_delta", map[string]any{
++			"type":  "content_block_delta",
++			"index": 2,
++			"delta": map[string]any{"type": "text_delta", "text": claudeSummary(query, results)},
++		}); err != nil {
++			return err
++		}
++		if err := writeSSE(c, "content_block_stop", map[string]any{"type": "content_block_stop", "index": 2}); err != nil {
++			return err
++		}
++	}
++
++	if err := writeSSE(c, "message_delta", map[string]any{
++		"type":  "message_delta",
++		"delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil},
++		"usage": map[string]any{"output_tokens": 0},
++	}); err != nil {
++		return err
++	}
++	return writeSSE(c, "message_stop", map[string]any{"type": "message_stop"})
++}
++
++// writeSSE writes one event. The host's event writer appends the blank line
++// that ends an event after a data line.
++func writeSSE(c *gin.Context, event string, payload any) error {
++	data, err := common.Marshal(payload)
++	if err != nil {
++		return err
++	}
++	c.Render(-1, common.CustomEvent{Data: "event: " + event + "\n"})
++	c.Render(-1, common.CustomEvent{Data: "data: " + string(data)})
++	if flusher, ok := c.Writer.(http.Flusher); ok {
++		flusher.Flush()
++	}
++	return nil
++}
++
++// quoteJSON renders a string as a JSON string literal.
++func quoteJSON(value string) string {
++	data, err := common.Marshal(value)
++	if err != nil {
++		return `""`
++	}
++	return string(data)
++}
++
++func itoa(value int) string {
++	data, err := common.Marshal(value)
++	if err != nil {
++		return "0"
++	}
++	return string(data)
++}
++
++func newID(prefix string) string {
++	buffer := make([]byte, 12)
++	if _, err := rand.Read(buffer); err != nil {
++		return prefix + "000000000000000000000000"
++	}
++	return prefix + hex.EncodeToString(buffer)
++}
+diff --git a/relay/searchhijack/claude_test.go b/relay/searchhijack/claude_test.go
+new file mode 100644
+index 0000000..327b50e
+--- /dev/null
++++ b/relay/searchhijack/claude_test.go
+@@ -0,0 +1,124 @@
++package searchhijack
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/relaykit/dto"
++
++	"github.com/gin-gonic/gin"
++)
++
++func TestHasClaudeServerSearchTool(t *testing.T) {
++	native := []any{
++		map[string]any{"type": "web_search_20250305", "name": "web_search", "max_uses": float64(8)},
++	}
++	if !hasClaudeServerSearchTool(native) {
++		t.Fatal("native search tool was not detected")
++	}
++	plain := []any{
++		map[string]any{"type": "custom", "name": "WebSearch", "input_schema": map[string]any{}},
++	}
++	if hasClaudeServerSearchTool(plain) {
++		t.Fatal("a client tool must not be treated as a native search tool")
++	}
++	if hasClaudeServerSearchTool(nil) {
++		t.Fatal("no tools must not match")
++	}
++}
++
++func TestClaudeNestedSearchQuery(t *testing.T) {
++	stringContent := &dto.ClaudeRequest{Messages: []dto.ClaudeMessage{
++		{Role: "user", Content: "Perform a web search for the query: best pizza in naples"},
++	}}
++	if got := claudeNestedSearchQuery(stringContent); got != "best pizza in naples" {
++		t.Fatalf("string content query = %q", got)
++	}
++
++	blockContent := &dto.ClaudeRequest{Messages: []dto.ClaudeMessage{
++		{Role: "user", Content: []any{
++			map[string]any{"type": "text", "text": "Perform a web search for the query: rust async"},
++		}},
++	}}
++	if got := claudeNestedSearchQuery(blockContent); got != "rust async" {
++		t.Fatalf("block content query = %q", got)
++	}
++
++	typed := &dto.ClaudeRequest{Messages: []dto.ClaudeMessage{
++		{Role: "user", Content: "Perform a web search for the query: typed blocks\n\nsecond line"},
++	}}
++	if got := claudeNestedSearchQuery(typed); got != "typed blocks" {
++		t.Fatalf("query stops at the first line, got %q", got)
++	}
++
++	conversation := &dto.ClaudeRequest{Messages: []dto.ClaudeMessage{
++		{Role: "user", Content: "hello"},
++		{Role: "assistant", Content: "Perform a web search for the query: ignored"},
++	}}
++	if got := claudeNestedSearchQuery(conversation); got != "" {
++		t.Fatalf("only user messages carry the query, got %q", got)
++	}
++}
++
++func TestClaudeMessageBlocks(t *testing.T) {
++	results := []Result{{Title: "First", URL: "https://example.com/1"}}
++	message := claudeMessage("msg_1", "claude-sonnet-4-5", "srvtoolu_1", "q", results, false)
++
++	content, ok := message["content"].([]any)
++	if !ok || len(content) != 2 {
++		t.Fatalf("expected the tool call and its result, got %#v", message["content"])
++	}
++	toolUse, ok := content[0].(map[string]any)
++	if !ok || toolUse["type"] != "server_tool_use" || toolUse["name"] != "web_search" {
++		t.Fatalf("first block = %#v", content[0])
++	}
++	toolResult, ok := content[1].(map[string]any)
++	if !ok || toolResult["type"] != "web_search_tool_result" || toolResult["tool_use_id"] != "srvtoolu_1" {
++		t.Fatalf("second block = %#v", content[1])
++	}
++	entries, ok := toolResult["content"].([]any)
++	if !ok || len(entries) != 1 {
++		t.Fatalf("result entries = %#v", toolResult["content"])
++	}
++	entry := entries[0].(map[string]any)
++	if entry["type"] != "web_search_result" || entry["url"] != "https://example.com/1" {
++		t.Fatalf("result entry = %#v", entry)
++	}
++	if message["stop_reason"] != "end_turn" {
++		t.Fatalf("stop_reason = %#v", message["stop_reason"])
++	}
++}
++
++func TestWriteClaudeStreamFrames(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++
++	results := []Result{{Title: "First", URL: "https://example.com/1"}}
++	if err := writeClaudeStream(c, "msg_1", "claude-sonnet-4-5", "srvtoolu_1", "q", results, true); err != nil {
++		t.Fatalf("writeClaudeStream: %v", err)
++	}
++
++	if contentType := recorder.Header().Get("Content-Type"); contentType != "text/event-stream" {
++		t.Fatalf("Content-Type = %q", contentType)
++	}
++	body := recorder.Body.String()
++	for _, want := range []string{
++		"event: message_start\n",
++		`"type":"server_tool_use"`,
++		`"partial_json":"{\"query\":\"q\"}"`,
++		`"type":"web_search_tool_result"`,
++		`"type":"web_search_result"`,
++		`"stop_reason":"end_turn"`,
++		"event: message_stop\n",
++	} {
++		if !strings.Contains(body, want) {
++			t.Fatalf("stream is missing %q:\n%s", want, body)
++		}
++	}
++	// Every data line must end an event with a blank line.
++	if strings.Count(body, "\n\n") < 7 {
++		t.Fatalf("events are not terminated:\n%q", body)
++	}
++}
+diff --git a/relay/searchhijack/responses.go b/relay/searchhijack/responses.go
+new file mode 100644
+index 0000000..173dd89
+--- /dev/null
++++ b/relay/searchhijack/responses.go
+@@ -0,0 +1,349 @@
++package searchhijack
++
++import (
++	"encoding/json"
++	"net/http"
++	"strings"
++
++	"github.com/QuantumNous/new-api/common"
++
++	"github.com/gin-gonic/gin"
++)
++
++// ResponsesWebSearchFunctionName is the function tool that stands in for the
++// hosted Responses web search while the relay runs the searches itself.
++const ResponsesWebSearchFunctionName = "web_search"
++
++const responsesWebSearchDescription = "Search the web for current information. " +
++	"Call this whenever the answer depends on facts you cannot confirm from the conversation."
++
++// HasResponsesWebSearchTool reports whether a Responses request declares a
++// hosted web search tool, such as {"type":"web_search"}.
++func HasResponsesWebSearchTool(tools json.RawMessage) bool {
++	_, ok := RewriteResponsesWebSearchTools(tools)
++	return ok
++}
++
++// RewriteResponsesWebSearchTools swaps every hosted web search tool for the
++// plain function tool the relay can answer itself. ok is false when the
++// request declares no hosted search tool.
++func RewriteResponsesWebSearchTools(tools json.RawMessage) (json.RawMessage, bool) {
++	if len(tools) == 0 {
++		return nil, false
++	}
++	var list []any
++	if err := common.Unmarshal(tools, &list); err != nil {
++		return nil, false
++	}
++	replaced := false
++	for index, raw := range list {
++		tool, ok := raw.(map[string]any)
++		if !ok {
++			continue
++		}
++		toolType, _ := tool["type"].(string)
++		if !strings.HasPrefix(toolType, "web_search") {
++			continue
++		}
++		list[index] = responsesWebSearchFunctionTool()
++		replaced = true
++	}
++	if !replaced {
++		return nil, false
++	}
++	rewritten, err := common.Marshal(list)
++	if err != nil {
++		return nil, false
++	}
++	return rewritten, true
++}
++
++// RewriteResponsesWebSearchToolChoice maps a forced hosted search tool choice
++// to the function tool that replaces it. Any other choice is returned as is.
++func RewriteResponsesWebSearchToolChoice(choice json.RawMessage) json.RawMessage {
++	if len(choice) == 0 {
++		return choice
++	}
++	var object map[string]any
++	if err := common.Unmarshal(choice, &object); err != nil {
++		return choice
++	}
++	if toolType, _ := object["type"].(string); !strings.HasPrefix(toolType, "web_search") {
++		return choice
++	}
++	return json.RawMessage(`{"type":"function","name":"` + ResponsesWebSearchFunctionName + `"}`)
++}
++
++func responsesWebSearchFunctionTool() map[string]any {
++	return map[string]any{
++		"type":        "function",
++		"name":        ResponsesWebSearchFunctionName,
++		"description": responsesWebSearchDescription,
++		"parameters": map[string]any{
++			"type": "object",
++			"properties": map[string]any{
++				"query": map[string]any{
++					"type":        "string",
++					"description": "The search query.",
++				},
++			},
++			"required":             []any{"query"},
++			"additionalProperties": false,
++		},
++	}
++}
++
++// ResponsesSearchCall is one web search the model asked for.
++type ResponsesSearchCall struct {
++	CallID string
++	Query  string
++}
++
++// ResponsesWebSearchCalls collects the web search calls of one round.
++func ResponsesWebSearchCalls(output []any) []ResponsesSearchCall {
++	var calls []ResponsesSearchCall
++	for _, raw := range output {
++		item, ok := raw.(map[string]any)
++		if !ok {
++			continue
++		}
++		if itemType, _ := item["type"].(string); itemType != "function_call" {
++			continue
++		}
++		if name, _ := item["name"].(string); name != ResponsesWebSearchFunctionName {
++			continue
++		}
++		callID, _ := item["call_id"].(string)
++		arguments, _ := item["arguments"].(string)
++		calls = append(calls, ResponsesSearchCall{CallID: callID, Query: responsesSearchQuery(arguments)})
++	}
++	return calls
++}
++
++// ResponsesOtherFunctionCalls lists the function calls of one round that the
++// relay cannot answer, so the model can be told to ask again.
++func ResponsesOtherFunctionCalls(output []any) []ResponsesSearchCall {
++	var calls []ResponsesSearchCall
++	for _, raw := range output {
++		item, ok := raw.(map[string]any)
++		if !ok {
++			continue
++		}
++		if itemType, _ := item["type"].(string); itemType != "function_call" {
++			continue
++		}
++		if name, _ := item["name"].(string); name == ResponsesWebSearchFunctionName {
++			continue
++		}
++		callID, _ := item["call_id"].(string)
++		name, _ := item["name"].(string)
++		calls = append(calls, ResponsesSearchCall{CallID: callID, Query: name})
++	}
++	return calls
++}
++
++func responsesSearchQuery(arguments string) string {
++	var payload struct {
++		Query string `json:"query"`
++	}
++	if err := common.Unmarshal([]byte(arguments), &payload); err == nil {
++		if query := strings.TrimSpace(payload.Query); query != "" {
++			return query
++		}
++	}
++	return strings.TrimSpace(arguments)
++}
++
++// ResponsesSearchOutput builds the function_call_output item carrying the
++// search hits.
++func ResponsesSearchOutput(callID, query string, results []Result, searchErr error) map[string]any {
++	payload := map[string]any{"query": query}
++	entries := make([]map[string]any, 0, len(results))
++	for _, result := range results {
++		entries = append(entries, map[string]any{
++			"title":   result.Title,
++			"url":     result.URL,
++			"snippet": result.Content,
++		})
++	}
++	payload["results"] = entries
++	if searchErr != nil {
++		payload["error"] = searchErr.Error()
++	}
++	encoded, _ := common.Marshal(payload)
++	return map[string]any{
++		"type":    "function_call_output",
++		"call_id": callID,
++		"output":  string(encoded),
++	}
++}
++
++// ResponsesDeferredOutput apologizes for a tool call the relay cannot run; the
++// model is expected to ask again once the search results are in.
++func ResponsesDeferredOutput(callID, name string) map[string]any {
++	encoded, _ := common.Marshal(map[string]any{
++		"error": "the tool " + name + " is not available while the web search runs; ask again after reading the search results",
++	})
++	return map[string]any{
++		"type":    "function_call_output",
++		"call_id": callID,
++		"output":  string(encoded),
++	}
++}
++
++// RemoveResponsesWebSearchFunction drops the stand-in search tool so the next
++// round has no way to search again.
++func RemoveResponsesWebSearchFunction(payload map[string]any) {
++	tools, ok := payload["tools"].([]any)
++	if !ok {
++		return
++	}
++	kept := make([]any, 0, len(tools))
++	for _, raw := range tools {
++		tool, ok := raw.(map[string]any)
++		if ok {
++			name, _ := tool["name"].(string)
++			toolType, _ := tool["type"].(string)
++			if toolType == "function" && name == ResponsesWebSearchFunctionName {
++				continue
++			}
++		}
++		kept = append(kept, raw)
++	}
++	payload["tools"] = kept
++	if choice, ok := payload["tool_choice"].(map[string]any); ok {
++		if name, _ := choice["name"].(string); name == ResponsesWebSearchFunctionName {
++			payload["tool_choice"] = "auto"
++		}
++	}
++}
++
++// WriteResponsesAnswer writes the final answer, as JSON or as the Responses
++// event stream the client asked for.
++func WriteResponsesAnswer(c *gin.Context, stream bool, response map[string]any) error {
++	if !stream {
++		c.JSON(http.StatusOK, response)
++		return nil
++	}
++	header := c.Writer.Header()
++	header.Set("Content-Type", "text/event-stream")
++	header.Set("Cache-Control", "no-cache")
++	header.Set("Connection", "keep-alive")
++	header.Set("X-Accel-Buffering", "no")
++	c.Writer.WriteHeader(http.StatusOK)
++
++	shell := responsesShell(response)
++	if err := writeSSE(c, "response.created", map[string]any{
++		"type":     "response.created",
++		"response": shell,
++	}); err != nil {
++		return err
++	}
++	if err := writeSSE(c, "response.in_progress", map[string]any{
++		"type":     "response.in_progress",
++		"response": shell,
++	}); err != nil {
++		return err
++	}
++
++	output, _ := response["output"].([]any)
++	for index, raw := range output {
++		item, ok := raw.(map[string]any)
++		if !ok {
++			continue
++		}
++		if err := writeSSE(c, "response.output_item.added", map[string]any{
++			"type":         "response.output_item.added",
++			"output_index": index,
++			"item":         item,
++		}); err != nil {
++			return err
++		}
++		if itemType, _ := item["type"].(string); itemType == "message" {
++			if err := writeResponsesMessage(c, index, item); err != nil {
++				return err
++			}
++		}
++		if err := writeSSE(c, "response.output_item.done", map[string]any{
++			"type":         "response.output_item.done",
++			"output_index": index,
++			"item":         item,
++		}); err != nil {
++			return err
++		}
++	}
++
++	return writeSSE(c, "response.completed", map[string]any{
++		"type":     "response.completed",
++		"response": response,
++	})
++}
++
++// writeResponsesMessage streams the text parts of one message item.
++func writeResponsesMessage(c *gin.Context, outputIndex int, item map[string]any) error {
++	itemID, _ := item["id"].(string)
++	parts, _ := item["content"].([]any)
++	for contentIndex, raw := range parts {
++		part, ok := raw.(map[string]any)
++		if !ok {
++			continue
++		}
++		if partType, _ := part["type"].(string); partType != "output_text" {
++			continue
++		}
++		text, _ := part["text"].(string)
++		if err := writeSSE(c, "response.content_part.added", map[string]any{
++			"type":          "response.content_part.added",
++			"item_id":       itemID,
++			"output_index":  outputIndex,
++			"content_index": contentIndex,
++			"part": map[string]any{
++				"type":        "output_text",
++				"text":        "",
++				"annotations": []any{},
++			},
++		}); err != nil {
++			return err
++		}
++		if err := writeSSE(c, "response.output_text.delta", map[string]any{
++			"type":          "response.output_text.delta",
++			"item_id":       itemID,
++			"output_index":  outputIndex,
++			"content_index": contentIndex,
++			"delta":         text,
++		}); err != nil {
++			return err
++		}
++		if err := writeSSE(c, "response.output_text.done", map[string]any{
++			"type":          "response.output_text.done",
++			"item_id":       itemID,
++			"output_index":  outputIndex,
++			"content_index": contentIndex,
++			"text":          text,
++		}); err != nil {
++			return err
++		}
++		if err := writeSSE(c, "response.content_part.done", map[string]any{
++			"type":          "response.content_part.done",
++			"item_id":       itemID,
++			"output_index":  outputIndex,
++			"content_index": contentIndex,
++			"part":          part,
++		}); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// responsesShell is the in-progress copy sent before the output arrives.
++func responsesShell(response map[string]any) map[string]any {
++	shell := make(map[string]any, len(response))
++	for key, value := range response {
++		shell[key] = value
++	}
++	shell["status"] = "in_progress"
++	shell["output"] = []any{}
++	shell["usage"] = nil
++	return shell
++}
+diff --git a/relay/searchhijack/responses_test.go b/relay/searchhijack/responses_test.go
+new file mode 100644
+index 0000000..a3583c7
+--- /dev/null
++++ b/relay/searchhijack/responses_test.go
+@@ -0,0 +1,171 @@
++package searchhijack
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++
++	"github.com/gin-gonic/gin"
++)
++
++func TestRewriteResponsesWebSearchTools(t *testing.T) {
++	tools := json.RawMessage(`[
++		{"type":"function","name":"shell","parameters":{"type":"object","properties":{}}},
++		{"type":"web_search"}
++	]`)
++	if !HasResponsesWebSearchTool(tools) {
++		t.Fatal("hosted web search was not detected")
++	}
++	rewritten, ok := RewriteResponsesWebSearchTools(tools)
++	if !ok {
++		t.Fatal("tools were not rewritten")
++	}
++	var list []map[string]any
++	if err := common.Unmarshal(rewritten, &list); err != nil {
++		t.Fatalf("rewritten tools are not JSON: %v", err)
++	}
++	if len(list) != 2 {
++		t.Fatalf("expected both tools to survive, got %#v", list)
++	}
++	if list[0]["name"] != "shell" {
++		t.Fatalf("the client tool was dropped: %#v", list[0])
++	}
++	if list[1]["type"] != "function" || list[1]["name"] != ResponsesWebSearchFunctionName {
++		t.Fatalf("web search was not turned into a function tool: %#v", list[1])
++	}
++
++	plain := json.RawMessage(`[{"type":"function","name":"shell","parameters":{}}]`)
++	if HasResponsesWebSearchTool(plain) {
++		t.Fatal("a request without hosted search must not match")
++	}
++	if _, ok := RewriteResponsesWebSearchTools(plain); ok {
++		t.Fatal("tools without hosted search must be left alone")
++	}
++}
++
++func TestRewriteResponsesWebSearchToolChoice(t *testing.T) {
++	forced := json.RawMessage(`{"type":"web_search"}`)
++	if got := string(RewriteResponsesWebSearchToolChoice(forced)); got != `{"type":"function","name":"web_search"}` {
++		t.Fatalf("forced search choice = %s", got)
++	}
++	auto := json.RawMessage(`"auto"`)
++	if got := string(RewriteResponsesWebSearchToolChoice(auto)); got != `"auto"` {
++		t.Fatalf("auto choice must stay, got %s", got)
++	}
++}
++
++func TestResponsesWebSearchCalls(t *testing.T) {
++	output := []any{
++		map[string]any{"type": "reasoning", "id": "rs_1"},
++		map[string]any{
++			"type":      "function_call",
++			"id":        "fc_1",
++			"call_id":   "call_1",
++			"name":      "web_search",
++			"arguments": `{"query":"rust async runtime"}`,
++		},
++		map[string]any{
++			"type":      "function_call",
++			"id":        "fc_2",
++			"call_id":   "call_2",
++			"name":      "shell",
++			"arguments": `{"command":["ls"]}`,
++		},
++	}
++	calls := ResponsesWebSearchCalls(output)
++	if len(calls) != 1 || calls[0].CallID != "call_1" || calls[0].Query != "rust async runtime" {
++		t.Fatalf("search calls = %#v", calls)
++	}
++	others := ResponsesOtherFunctionCalls(output)
++	if len(others) != 1 || others[0].CallID != "call_2" || others[0].Query != "shell" {
++		t.Fatalf("other calls = %#v", others)
++	}
++}
++
++func TestResponsesSearchOutput(t *testing.T) {
++	item := ResponsesSearchOutput("call_1", "rust", []Result{{Title: "T", URL: "https://e.com", Content: "snippet"}}, nil)
++	if item["type"] != "function_call_output" || item["call_id"] != "call_1" {
++		t.Fatalf("output item = %#v", item)
++	}
++	text, _ := item["output"].(string)
++	var payload struct {
++		Query   string `json:"query"`
++		Results []struct {
++			Title   string `json:"title"`
++			URL     string `json:"url"`
++			Snippet string `json:"snippet"`
++		} `json:"results"`
++	}
++	if err := common.Unmarshal([]byte(text), &payload); err != nil {
++		t.Fatalf("output is not JSON: %v (%s)", err, text)
++	}
++	if payload.Query != "rust" || len(payload.Results) != 1 || payload.Results[0].URL != "https://e.com" {
++		t.Fatalf("output payload = %#v", payload)
++	}
++}
++
++func TestRemoveResponsesWebSearchFunction(t *testing.T) {
++	payload := map[string]any{
++		"tools": []any{
++			map[string]any{"type": "function", "name": "shell"},
++			map[string]any{"type": "function", "name": ResponsesWebSearchFunctionName},
++		},
++		"tool_choice": map[string]any{"type": "function", "name": ResponsesWebSearchFunctionName},
++	}
++	RemoveResponsesWebSearchFunction(payload)
++	tools := payload["tools"].([]any)
++	if len(tools) != 1 {
++		t.Fatalf("expected the search tool to go, got %#v", tools)
++	}
++	if payload["tool_choice"] != "auto" {
++		t.Fatalf("a forced search choice must fall back to auto, got %#v", payload["tool_choice"])
++	}
++}
++
++func TestWriteResponsesAnswerStream(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(recorder)
++
++	response := map[string]any{
++		"id":     "resp_1",
++		"object": "response",
++		"status": "completed",
++		"output": []any{
++			map[string]any{
++				"type":   "message",
++				"id":     "msg_1",
++				"role":   "assistant",
++				"status": "completed",
++				"content": []any{
++					map[string]any{"type": "output_text", "text": "hello"},
++				},
++			},
++		},
++		"usage": map[string]any{"input_tokens": float64(3), "output_tokens": float64(2)},
++	}
++	if err := WriteResponsesAnswer(c, true, response); err != nil {
++		t.Fatalf("WriteResponsesAnswer: %v", err)
++	}
++	body := recorder.Body.String()
++	for _, want := range []string{
++		"event: response.created\n",
++		"event: response.in_progress\n",
++		`"type":"response.output_item.added"`,
++		`"delta":"hello"`,
++		`"type":"response.output_item.done"`,
++		"event: response.completed\n",
++		`"id":"resp_1"`,
++	} {
++		if !strings.Contains(body, want) {
++			t.Fatalf("stream is missing %q:\n%s", want, body)
++		}
++	}
++	// The created shell announces an in-progress response with no output yet.
++	if !strings.Contains(body, `"status":"in_progress"`) {
++		t.Fatalf("the created event must open the response:\n%s", body)
++	}
++}
+diff --git a/relay/searchhijack/searchhijack.go b/relay/searchhijack/searchhijack.go
+new file mode 100644
+index 0000000..a07bcfe
+--- /dev/null
++++ b/relay/searchhijack/searchhijack.go
+@@ -0,0 +1,70 @@
++// Package searchhijack answers a client's native web-search tool call from a
++// SearXNG instance instead of the vendor's server-side search.
++//
++// It is gated by setting/operation_setting.SearchHijackSetting. A disabled
++// setting, a request without a native search tool, or a request whose model or
++// path does not match keeps the ordinary relay path untouched.
++package searchhijack
++
++import (
++	"regexp"
++	"strings"
++	"sync"
++
++	"github.com/QuantumNous/new-api/setting/operation_setting"
++)
++
++// Result is one SearXNG hit.
++type Result struct {
++	Title   string `json:"title"`
++	URL     string `json:"url"`
++	Content string `json:"content"`
++}
++
++var (
++	regexCacheMu sync.RWMutex
++	regexCache   = make(map[string]*regexp.Regexp)
++)
++
++// Enabled reports whether the hijack may run for this model and path.
++func Enabled(model, path string) bool {
++	setting := operation_setting.GetSearchHijackSetting()
++	if setting == nil || !setting.Enabled || strings.TrimSpace(setting.SearxngURL) == "" {
++		return false
++	}
++	return matchAnyRegex(setting.ModelRegex, model) && matchAnyRegex(setting.PathRegex, path)
++}
++
++// matchAnyRegex treats an empty pattern list as "matches everything".
++func matchAnyRegex(patterns []string, value string) bool {
++	if len(patterns) == 0 {
++		return true
++	}
++	for _, pattern := range patterns {
++		pattern = strings.TrimSpace(pattern)
++		if pattern == "" {
++			continue
++		}
++		if compiled := compileCached(pattern); compiled != nil && compiled.MatchString(value) {
++			return true
++		}
++	}
++	return false
++}
++
++func compileCached(pattern string) *regexp.Regexp {
++	regexCacheMu.RLock()
++	compiled, ok := regexCache[pattern]
++	regexCacheMu.RUnlock()
++	if ok {
++		return compiled
++	}
++	compiled, err := regexp.Compile(pattern)
++	if err != nil {
++		return nil
++	}
++	regexCacheMu.Lock()
++	regexCache[pattern] = compiled
++	regexCacheMu.Unlock()
++	return compiled
++}
+diff --git a/relay/searchhijack/searxng.go b/relay/searchhijack/searxng.go
+new file mode 100644
+index 0000000..229f546
+--- /dev/null
++++ b/relay/searchhijack/searxng.go
+@@ -0,0 +1,109 @@
++package searchhijack
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/QuantumNous/new-api/setting/operation_setting"
++)
++
++// maxSearxngBodyBytes bounds one SearXNG reply.
++const maxSearxngBodyBytes = 4 << 20
++
++type searxngResponse struct {
++	Results []Result `json:"results"`
++}
++
++// Search runs one query against the configured SearXNG instance. The caller
++// caps the result count.
++func Search(ctx context.Context, query string) ([]Result, error) {
++	query = strings.TrimSpace(query)
++	if query == "" {
++		return nil, fmt.Errorf("search query is empty")
++	}
++	setting := operation_setting.GetSearchHijackSetting()
++	if setting == nil {
++		return nil, fmt.Errorf("search hijack is not configured")
++	}
++	base := strings.TrimSpace(setting.SearxngURL)
++	if base == "" {
++		return nil, fmt.Errorf("searxng address is empty")
++	}
++
++	endpoint, err := searxngEndpoint(base)
++	if err != nil {
++		return nil, err
++	}
++	params := url.Values{}
++	params.Set("q", query)
++	params.Set("format", "json")
++	endpoint += "?" + params.Encode()
++
++	timeout := time.Duration(setting.TimeoutSeconds) * time.Second
++	if timeout <= 0 {
++		timeout = 10 * time.Second
++	}
++	requestCtx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++
++	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
++	if err != nil {
++		return nil, err
++	}
++	request.Header.Set("Accept", "application/json")
++
++	response, err := http.DefaultClient.Do(request)
++	if err != nil {
++		return nil, err
++	}
++	defer response.Body.Close()
++
++	if response.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("searxng returned status %d", response.StatusCode)
++	}
++	body, err := io.ReadAll(io.LimitReader(response.Body, maxSearxngBodyBytes))
++	if err != nil {
++		return nil, err
++	}
++	var payload searxngResponse
++	if err := json.Unmarshal(body, &payload); err != nil {
++		return nil, fmt.Errorf("searxng response is not valid JSON: %w", err)
++	}
++
++	results := make([]Result, 0, len(payload.Results))
++	for _, result := range payload.Results {
++		if strings.TrimSpace(result.URL) == "" {
++			continue
++		}
++		results = append(results, result)
++	}
++	return results, nil
++}
++
++// searxngEndpoint turns the configured address into the JSON search endpoint.
++func searxngEndpoint(base string) (string, error) {
++	parsed, err := url.Parse(base)
++	if err != nil {
++		return "", fmt.Errorf("invalid searxng address: %w", err)
++	}
++	if parsed.Scheme != "http" && parsed.Scheme != "https" {
++		return "", fmt.Errorf("searxng address must be http or https")
++	}
++	if parsed.Host == "" {
++		return "", fmt.Errorf("searxng address has no host")
++	}
++	path := strings.TrimRight(parsed.Path, "/")
++	if !strings.HasSuffix(path, "/search") {
++		path += "/search"
++	}
++	parsed.Path = path
++	parsed.RawQuery = ""
++	parsed.Fragment = ""
++	return parsed.String(), nil
++}
+diff --git a/setting/operation_setting/search_hijack_setting.go b/setting/operation_setting/search_hijack_setting.go
+new file mode 100644
+index 0000000..b90f70b
+--- /dev/null
++++ b/setting/operation_setting/search_hijack_setting.go
+@@ -0,0 +1,49 @@
++package operation_setting
++
++import "github.com/QuantumNous/new-api/setting/config"
++
++// SearchHijackSetting answers a client's native web-search tool call from a
++// SearXNG instance instead of the vendor's server-side search.
++//
++// The gate is a plain option switch: while Enabled is false (the default),
++// every request takes the untouched relay path.
++type SearchHijackSetting struct {
++	Enabled bool `json:"enabled"`
++	// SearxngURL is the SearXNG address, such as http://searxng:8080. A path
++	// ending in /search is used as it is, anything else gets /search appended.
++	SearxngURL string `json:"searxng_url"`
++	// ModelRegex limits the hijack to matching model names; empty means all.
++	ModelRegex []string `json:"model_regex"`
++	// PathRegex limits the hijack to matching request paths; empty means all.
++	PathRegex []string `json:"path_regex"`
++	// MaxResults caps how many hits go back to the client.
++	MaxResults int `json:"max_results"`
++	// TimeoutSeconds bounds one SearXNG lookup.
++	TimeoutSeconds int `json:"timeout_seconds"`
++	// IncludeText appends one short text block to the synthesized answer.
++	IncludeText bool `json:"include_text"`
++	// BillSearches reports each hijacked search as a billable web search. It
++	// applies only on a channel whose adaptor sets a web-search billing key.
++	BillSearches bool `json:"bill_searches"`
++}
++
++var searchHijackSetting = SearchHijackSetting{
++	Enabled:        false,
++	SearxngURL:     "",
++	ModelRegex:     []string{},
++	PathRegex:      []string{},
++	MaxResults:     8,
++	TimeoutSeconds: 10,
++	IncludeText:    false,
++	BillSearches:   false,
++}
++
++func init() {
++	config.GlobalConfig.Register("search_hijack_setting", &searchHijackSetting)
++}
++
++// GetSearchHijackSetting returns the live setting. An option update mutates
++// it in place, so callers read it per request.
++func GetSearchHijackSetting() *SearchHijackSetting {
++	return &searchHijackSetting
++}
