@@ -1,0 +1,30 @@
+diff --git a/router/provider_plugin_relay_test.go b/router/provider_plugin_relay_test.go
+index e47f381..a63603c 100644
+--- a/router/provider_plugin_relay_test.go
++++ b/router/provider_plugin_relay_test.go
+@@ -1575,7 +1575,6 @@ func TestPluginConverterEndpointsBillLikeAdvancedCustom(t *testing.T) {
+ 			standard: `{"created":1730000000,"data":[{"url":"https://img.example/1.png"},{"url":"https://img.example/2.png"}]}`},
+ 		"responses compact": {path: "/v1/responses/compact", body: `{"model":"` + relayTestModel + `","input":"hello there"}`,
+ 			standard: `{"id":"resp_1","object":"response.compaction","created_at":1730000000,"output":[],"usage":{"input_tokens":1000,"output_tokens":200,"total_tokens":1200}}`},
+-		"alpha search": {path: "/v1/alpha/search", body: `{"model":"` + relayTestModel + `","query":"weather"}`, standard: `{"results":[{"title":"Weather","url":"https://w.example"}]}`},
+ 		"deepseek tools search": {path: "/v1/tools/search", body: `{"query":"weather"}`, model: constant.DeepSeekSearchModel,
+ 			standard: `{"results":[{"title":"Weather","url":"https://w.example"}]}`},
+ 		"speech stream": {path: "/v1/audio/speech", body: `{"model":"` + relayTestModel + `","input":"hello there","voice":"alloy","stream_format":"sse"}`, standard: speech, stream: true},
+diff --git a/router/relay-router.go b/router/relay-router.go
+index ea907ac..1580767 100644
+--- a/router/relay-router.go
++++ b/router/relay-router.go
+@@ -111,10 +111,9 @@ func SetRelayRouter(router *gin.Engine) {
+ 			controller.Relay(c, types.RelayFormatOpenAIResponsesCompaction)
+ 		})
+ 
+-		// alpha search related routes (Codex standalone web search)
+-		httpRouter.POST("/alpha/search", func(c *gin.Context) {
+-			controller.Relay(c, types.RelayFormatOpenAIAlphaSearch)
+-		})
++		// /v1/alpha/search (Codex standalone web search) has no host route: a
++		// static route here would shadow plugin routes as host_route, and the
++		// plugin dispatcher answers the path instead.
+ 
+ 		// DeepSeek Search and Fetch API routes
+ 		httpRouter.POST("/tools/search", func(c *gin.Context) {

@@ -139,6 +139,11 @@ jobs:
           source scripts/common.sh
           apply_patch secondary-domain new-api-src
 
+      - name: Drop the host alpha search route so plugin routes serve it
+        run: |
+          source scripts/common.sh
+          apply_patch alpha-search-plugin-route new-api-src
+
       - name: Stamp upstream build version
         id: version
         run: |
@@ -164,6 +169,7 @@ jobs:
           grep -q 'AstrLink Guard' new-api-src/plugins/tasks/request-mask/plugin.js && echo "privacy-masking: model config OK" || { echo "privacy-masking: model config MISSING"; exit 1; }
           grep -q "'/dashboard/privacy'" new-api-src/web/src/hooks/use-sidebar-data.ts && echo "privacy-masking: admin sidebar entry OK" || { echo "privacy-masking: admin sidebar entry MISSING"; exit 1; }
           test -f new-api-src/web/src/features/channels/channel-archive.tsx && grep -q 'ChannelArchiveToggle' new-api-src/web/src/features/channels/components/channels-table.tsx && grep -q 'ChannelArchiveMenuItem' new-api-src/web/src/features/channels/components/data-table-row-actions.tsx && grep -q 'ChannelArchiveBulkActions' new-api-src/web/src/features/channels/components/data-table-bulk-actions.tsx && echo "channel-archive: module and hooks OK" || { echo "channel-archive: module or hooks MISSING"; exit 1; }
+          ! grep -q 'POST("/alpha/search"' new-api-src/router/relay-router.go && echo "alpha-search-plugin-route: host route removed OK" || { echo "alpha-search-plugin-route: host route STILL REGISTERED"; exit 1; }
 
       - name: Login to GHCR
         uses: docker/login-action@v4
