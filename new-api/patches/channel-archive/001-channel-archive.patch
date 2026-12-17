@@ -68,10 +68,10 @@ index af13defd8..02d137d2f 100644
  
 diff --git a/web/src/features/channels/channel-archive.tsx b/web/src/features/channels/channel-archive.tsx
 new file mode 100644
-index 000000000..775c5a900
+index 000000000..99f82b2ce
 --- /dev/null
 +++ b/web/src/features/channels/channel-archive.tsx
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,293 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -112,7 +112,11 @@ index 000000000..775c5a900
 +
 +import { updateChannel } from './api'
 +import { CHANNEL_STATUS } from './constants'
-+import { handleBatchDisable, handleBatchEnable } from './lib'
++import {
++  channelsQueryKeys,
++  handleBatchDisable,
++  handleBatchEnable,
++} from './lib'
 +import type {
 +  Channel,
 +  GetChannelsResponse,
@@ -165,7 +169,17 @@ index 000000000..775c5a900
 +  }
 +  const ids = targets.map((channel) => channel.id)
 +  if (archived) {
-+    await handleBatchDisable(ids, queryClient, onDone)
++    const idsToDisable = targets
++      .filter(
++        (channel) => channel.status !== CHANNEL_STATUS.MANUAL_DISABLED
++      )
++      .map((channel) => channel.id)
++    if (idsToDisable.length === 0) {
++      queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
++      onDone?.()
++      return
++    }
++    await handleBatchDisable(idsToDisable, queryClient, onDone)
 +  } else {
 +    await handleBatchEnable(ids, queryClient, onDone)
 +  }
