@@ -1,9 +1,77 @@
+diff --git a/web/src/components/data-table/core/pagination.tsx b/web/src/components/data-table/core/pagination.tsx
+index 68f379b8e..0c9945751 100644
+--- a/web/src/components/data-table/core/pagination.tsx
++++ b/web/src/components/data-table/core/pagination.tsx
+@@ -39,6 +39,7 @@ import { cn, getPageNumbers } from '@/lib/utils'
+ type DataTablePaginationProps<TData> = {
+   table: Table<TData>
+   compact?: boolean
++  totalLabel?: string
+ }
+ 
+ const PAGE_SIZE_OPTIONS = [10, 20, 30, 40, 50, 100] as const
+@@ -50,6 +51,7 @@ const PAGE_SIZE_SELECT_ITEMS = PAGE_SIZE_OPTIONS.map((pageSize) => ({
+ export function DataTablePagination<TData>({
+   table,
+   compact = false,
++  totalLabel,
+ }: DataTablePaginationProps<TData>) {
+   const { t } = useTranslation()
+   const pagination = table.getState().pagination
+@@ -57,6 +59,7 @@ export function DataTablePagination<TData>({
+   const pageSize = pagination.pageSize
+   const totalPages = table.getPageCount()
+   const totalRows = table.getRowCount()
++  const totalText = totalLabel ?? totalRows.toLocaleString()
+   const pageNumbers = getPageNumbers(currentPage, totalPages)
+   const pageItems = pageNumbers.map((page, index) => ({
+     page,
+@@ -70,7 +73,7 @@ export function DataTablePagination<TData>({
+         className='flex w-full min-w-0 flex-wrap items-center justify-between gap-2 text-sm'
+       >
+         <span className='text-muted-foreground min-w-0 [overflow-wrap:anywhere]'>
+-          {t('Total:')} {totalRows.toLocaleString()}
++          {t('Total:')} {totalText}
+         </span>
+         <div className='flex items-center gap-2'>
+           <Button
+@@ -112,7 +115,7 @@ export function DataTablePagination<TData>({
+         <div className='flex shrink-0 items-baseline gap-1.5 text-xs font-medium whitespace-nowrap sm:text-sm'>
+           <span className='text-muted-foreground/80'>{t('Total:')}</span>
+           <span className='text-foreground tabular-nums'>
+-            {totalRows.toLocaleString()}
++            {totalText}
+           </span>
+         </div>
+ 
+diff --git a/web/src/components/data-table/layout/data-table-page.tsx b/web/src/components/data-table/layout/data-table-page.tsx
+index af13defd8..02d137d2f 100644
+--- a/web/src/components/data-table/layout/data-table-page.tsx
++++ b/web/src/components/data-table/layout/data-table-page.tsx
+@@ -209,6 +209,9 @@ export type DataTablePageProps<TData> = {
+   /** Minimal previous/next pagination for narrow feature layouts. */
+   compactPagination?: boolean
+ 
++  /** Optional custom total label rendered by the pagination footer. */
++  paginationTotalLabel?: string
++
+   /**
+    * Render pagination via `PageFooterPortal` (sticks to page footer).
+    * Defaults to `true`. Set `false` to render inline below the table.
+@@ -399,6 +402,7 @@ function renderPagination<TData>(
+     <DataTablePagination
+       table={props.table}
+       compact={props.compactPagination}
++      totalLabel={props.paginationTotalLabel}
+     />
+   )
+ 
 diff --git a/web/src/features/channels/channel-archive.tsx b/web/src/features/channels/channel-archive.tsx
 new file mode 100644
-index 000000000..066c36f54
+index 000000000..775c5a900
 --- /dev/null
 +++ b/web/src/features/channels/channel-archive.tsx
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,279 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -105,7 +173,15 @@ index 000000000..066c36f54
 +
 +type ChannelsResponse = GetChannelsResponse | SearchChannelsResponse
 +
-+export function useArchivedChannelView() {
++type ChannelsResponseData = NonNullable<ChannelsResponse['data']> & {
++  archive_total_label?: string
++}
++
++function formatArchiveTotal(visible: number, original: number): string {
++  return `${visible.toLocaleString()} (${original.toLocaleString()})`
++}
++
++export function useArchivedChannelView(enableTagMode = false) {
 +  const [showArchived, setShowArchived] = useState(
 +    () => localStorage.getItem(SHOW_ARCHIVED_KEY) === 'true'
 +  )
@@ -119,17 +195,35 @@ index 000000000..066c36f54
 +    (response: ChannelsResponse): ChannelsResponse => {
 +      const items = response.data?.items
 +      if (showArchived || !items) return response
++      const visibleItems = items.filter(
++        (channel) => !isArchivedChannel(channel)
++      )
++      const hiddenCount = items.length - visibleItems.length
++      const originalTotal = response.data?.total ?? 0
++      const adjustedTotal = Math.max(0, originalTotal - hiddenCount)
++      const totalLabel =
++        !enableTagMode && hiddenCount > 0
++          ? formatArchiveTotal(adjustedTotal, originalTotal)
++          : undefined
 +      return {
 +        ...response,
 +        data: {
 +          ...response.data,
-+          items: items.filter((channel) => !isArchivedChannel(channel)),
++          items: visibleItems,
++          ...(totalLabel ? { archive_total_label: totalLabel } : {}),
 +        },
 +      } as ChannelsResponse
 +    },
-+    [showArchived]
++    [enableTagMode, showArchived]
 +  )
 +  return { showArchived, toggle, select }
++}
++
++export function getArchiveTotalLabel(
++  response: ChannelsResponse | undefined
++): string | undefined {
++  const data = response?.data as ChannelsResponseData | undefined
++  return data?.archive_total_label
 +}
 +
 +export function ChannelArchiveToggle({
@@ -283,29 +377,39 @@ index ba9448cf8..bd2d627ad 100644
          destructive
          handleConfirm={() => {
 diff --git a/web/src/features/channels/components/channels-table.tsx b/web/src/features/channels/components/channels-table.tsx
-index ee9c3ef14..78b8cf7ab 100644
+index ee9c3ef14..2c0ffbf05 100644
 --- a/web/src/features/channels/components/channels-table.tsx
 +++ b/web/src/features/channels/components/channels-table.tsx
-@@ -53,6 +53,10 @@ import { cn } from '@/lib/utils'
+@@ -53,6 +53,11 @@ import { cn } from '@/lib/utils'
  import { useAuthStore } from '@/stores/auth-store'
  
  import { getChannels, searchChannels, getGroups } from '../api'
 +import {
 +  ChannelArchiveToggle,
++  getArchiveTotalLabel,
 +  useArchivedChannelView,
 +} from '../channel-archive'
  import {
    DEFAULT_PAGE_SIZE,
    CHANNEL_STATUS,
-@@ -114,6 +118,7 @@ export function ChannelsTable() {
+@@ -114,6 +119,7 @@ export function ChannelsTable() {
      priorityActionContainer,
    } = useChannels()
    const isMobile = useMediaQuery('(max-width: 640px)')
-+  const channelArchive = useArchivedChannelView()
++  const channelArchive = useArchivedChannelView(enableTagMode)
  
    const idSort = sorting[0]?.id === 'id'
  
-@@ -234,6 +239,7 @@ export function ChannelsTable() {
+@@ -131,7 +137,7 @@ export function ChannelsTable() {
+     navigate: route.useNavigate(),
+     pagination: {
+       defaultPage: 1,
+-      defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
++      defaultPageSize: DEFAULT_PAGE_SIZE,
+     },
+     globalFilter: { enabled: true, key: 'filter' },
+     columnFilters: [
+@@ -234,6 +240,7 @@ export function ChannelsTable() {
    // Fetch channels data
    // eslint-disable-next-line @tanstack/query/exhaustive-deps
    const { data, isLoading, isFetching, refetch } = useQuery({
@@ -313,7 +417,15 @@ index ee9c3ef14..78b8cf7ab 100644
      queryKey: channelsQueryKeys.list({
        keyword: globalFilter,
        model: modelFilter,
-@@ -587,6 +593,7 @@ export function ChannelsTable() {
+@@ -527,6 +534,7 @@ export function ChannelsTable() {
+         <DataTablePage
+           table={table}
+           columns={columns}
++          paginationTotalLabel={getArchiveTotalLabel(data)}
+           isLoading={isLoading}
+           isFetching={isFetching}
+           emptyTitle={t('No Channels Found')}
+@@ -587,6 +595,7 @@ export function ChannelsTable() {
              ],
              preActions: (
                <>
@@ -366,3 +478,16 @@ index ffb199500..a7cfcf40a 100644
            {/* Manage Keys (only for multi-key channels) */}
            {isMultiKey && (
              <DropdownMenuItem onClick={handleManageKeys}>
+diff --git a/web/src/features/channels/constants.ts b/web/src/features/channels/constants.ts
+index c89dac42f..a154b83e4 100644
+--- a/web/src/features/channels/constants.ts
++++ b/web/src/features/channels/constants.ts
+@@ -391,7 +391,7 @@ export const SUCCESS_MESSAGES = {
+ // Default Values
+ // ============================================================================
+ 
+-export const DEFAULT_PAGE_SIZE = 20
++export const DEFAULT_PAGE_SIZE = 100
+ 
+ export const DEFAULT_CHANNEL_VALUES = {
+   name: '',

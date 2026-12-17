@@ -38,7 +38,9 @@ The date describes the source commit, not when the image was built. A runtime
 - `channel-archive`: pure frontend channel archiving. A manually disabled channel
   whose name contains `.archived` is hidden from the list by default; a toolbar
   toggle (localStorage), row/bulk archive and unarchive actions, and an English
-  note in the "Delete All Disabled" confirmation expose it. The implementation
+  note in the "Delete All Disabled" confirmation expose it. The channel table
+  defaults to 100 rows per page and shows the visible/archived-adjusted total
+  next to the original total as `22 (31)` (current page only). The implementation
   lives in a new `web/src/features/channels/channel-archive.tsx`; existing files
   only receive small hook insertions, and no locale files change. Backend data
   and routing are untouched.
