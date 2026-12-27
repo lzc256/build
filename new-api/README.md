@@ -120,8 +120,7 @@ Channel input parameters:
 | `CHANNEL_TYPE` | Channel type integer, as string |
 | `CHANNEL_ID` | Channel ID, as string |
 | `CHANNEL_IS_MULTI_KEY` | `"1"` if multi-key channel, `"0"` otherwise |
-| `CHANNEL_USED_QUOTA` | new-api's built-in channel used quota (same `channel.used_quota` as the Used badge), as string |
-| `CHANNEL_QUOTA_PER_UNIT` | Quota units per USD (`common.QuotaPerUnit`, default `"500000"`), as string; USD = `CHANNEL_USED_QUOTA / CHANNEL_QUOTA_PER_UNIT` |
+| `balance.used` (i.e. `newapi.environ.balance.used`) | Number: new-api's built-in channel used quota (`channel.used_quota`, behind the Used badge) already divided by `common.QuotaPerUnit` (default 500000) |
 
 ### `newapi.fetch(options)` — The Only Way Out
 
@@ -218,9 +217,10 @@ Component items (up to 20 valid items; invalid items are skipped):
   - `tooltip` (optional, non-empty string): hovering the pill shows new-api's
     native `<Tooltip>` popup displaying that text. Omit or leave empty for none.
 - `{ "type": "text", "text": "...", "color"?: Color }` — a plain text line.
-- `{ "type": "progress", "label": "...", "labelColor"?: NamedColor, "value": number, "mode"?: "remaining" | "used", "color"?: Color, "percentageText"?: string, "subText"?: string }`
+- `{ "type": "progress", "label": "...", "labelColor"?: NamedColor, "value": number, "mode"?: "remaining" | "used", "color"?: Color, "percentageText"?: string, "subText"?: string, "tooltip"?: string }`
   - Rendered as one row: colored `label` pill on the left, a short bar (`w-8`,
-    with extra vertical click padding `py-px -my-px`),
+    zero visual vertical padding; an invisible pseudo-element adds a 6px
+    top/bottom click hit area without changing row height),
     percentage text (in the resolved bar color), then `subText` (muted text).
   - `label` (required, non-empty) uses a colored pill; `labelColor` defaults to
     `"primary"` and accepts `NamedColor` (`bg-<token>/10` with matching `text-*`
@@ -235,7 +235,11 @@ Component items (up to 20 valid items; invalid items are skipped):
     ≤10%, `warning` ≤30%, else `success`); `"used"` uses `success` (<70%),
     `warning` (70–<90%), `danger` (≥90%). Only exact `"used"` selects `used`.
   - `subText` is shown right after the percentage. Clicking a progress bar
-    (or pressing Enter/Space on it) triggers channel balance refresh.
+    (or pressing Enter/Space on it) triggers channel balance refresh. When the
+    array contains no `progress` item, the first `tag` becomes the refresh
+    control instead (click or Enter/Space); it keeps its tooltip if any.
+  - `tooltip` (optional, non-empty string): hovering the bar shows new-api's
+    native `<Tooltip>` popup displaying that text (multi-line supported).
   - **Not supported** (ignored): `limit`, `rightText` (use `percentageText`),
     `subtext` (use `subText`), `resetAt`, `unit`.
 - `Color` for `progress` defaults to `"auto"` (`"auto"` also accepted):
