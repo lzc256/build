@@ -107,10 +107,10 @@ index 1d5557a..44b0521 100644
  	result, err := withBalanceTimeout(func() (channelBalanceResult, error) {
 diff --git a/controller/channel_balance_script.go b/controller/channel_balance_script.go
 new file mode 100644
-index 0000000..0e9e8f7
+index 0000000..43aa015
 --- /dev/null
 +++ b/controller/channel_balance_script.go
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,516 @@
 +package controller
 +
 +import (
@@ -122,6 +122,7 @@ index 0000000..0e9e8f7
 +	"net"
 +	"net/http"
 +	"net/url"
++	"os"
 +	"strconv"
 +	"strings"
 +	"time"
@@ -156,6 +157,7 @@ index 0000000..0e9e8f7
 +//	newapi.debug.log(...)  collected as the status message
 +//	newapi.balance.set(n)  required
 +//	newapi.message.set(textOrJSON)  replaces the stored channel description
++//	newapi.env.get(key)  reads a server environment variable ("" if unset)
 +//
 +// There is no file, process or socket access: fetch() is the only way out. A
 +// fetch at the channel base URL origin is exempt from the SSRF port/address
@@ -279,6 +281,7 @@ index 0000000..0e9e8f7
 +		},
 +		"balance": map[string]any{"set": moejs.NativeFunc(rt.balanceSet)},
 +		"message": map[string]any{"set": moejs.NativeFunc(rt.messageSet)},
++		"env":     map[string]any{"get": moejs.NativeFunc(rt.envGet)},
 +		"debug":   map[string]any{"log": moejs.NativeFunc(rt.debugLog)},
 +		"fetch":   moejs.NativeFunc(rt.fetch),
 +	}); err != nil {
@@ -399,6 +402,22 @@ index 0000000..0e9e8f7
 +	rt.customMessage = text
 +	rt.hasCustomMessage = true
 +	return moejs.Undefined(), nil
++}
++
++func (rt *balanceScriptRuntime) envGet(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
++	value := moejs.Arg(args, 0)
++	if value.IsNullish() {
++		return moejs.String(""), nil
++	}
++	key, err := realm.ToString(value)
++	if err != nil {
++		return moejs.Undefined(), err
++	}
++	name := strings.TrimSpace(key.GoString())
++	if name == "" {
++		return moejs.String(""), nil
++	}
++	return moejs.String(os.Getenv(name)), nil
 +}
 +
 +func (rt *balanceScriptRuntime) stateGetRaw(realm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
@@ -610,10 +629,10 @@ index 0000000..0e9e8f7
 +}
 diff --git a/controller/channel_balance_script_test.go b/controller/channel_balance_script_test.go
 new file mode 100644
-index 0000000..1f8e09d
+index 0000000..8f8e2a7
 --- /dev/null
 +++ b/controller/channel_balance_script_test.go
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,99 @@
 +package controller
 +
 +import (
@@ -690,6 +709,29 @@ index 0000000..1f8e09d
 +	assert.NotContains(t, info, balanceScriptOtherInfoKey)
 +	assert.Equal(t, "yes", info["keep"])
 +}
++
++func TestBalanceScriptEnvGetReadsServerEnv(t *testing.T) {
++	setupSub2APIBalanceTest(t)
++	t.Setenv("BALANCE_SCRIPT_TEST_ENV_KEY", "env-value-123")
++	baseURL := "https://example.com"
++	channel := &model.Channel{
++		Type:    constant.ChannelTypeSub2API,
++		BaseURL: &baseURL,
++		Key:     "sk-test",
++		Name:    "balance-script-env",
++	}
++	require.NoError(t, model.DB.Create(channel).Error)
++
++	_, _, err := updateChannelBalanceScript(channel, `
++		newapi.message.set(newapi.env.get(" BALANCE_SCRIPT_TEST_ENV_KEY ") + "|" + newapi.env.get("BALANCE_SCRIPT_TEST_UNSET_KEY"));
++		newapi.balance.set(1);
++	`)
++	require.NoError(t, err)
++
++	var fresh model.Channel
++	require.NoError(t, model.DB.First(&fresh, channel.Id).Error)
++	assert.Equal(t, "env-value-123|", fresh.GetOtherInfo()[balanceScriptOtherInfoKey])
++}
 diff --git a/model/channel.go b/model/channel.go
 index 5d3109c..49328fb 100644
 --- a/model/channel.go
@@ -729,7 +771,7 @@ index 2214781..e9d7cfe 100644
  	VertexKeyType                         VertexKeyType         `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
  	VertexProjectID                       string                `json:"vertex_project_id,omitempty"`  // 仅当 vertex_key_type=api_key 时使用；JSON 模式下从 service account 解析
 diff --git a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
-index 2d0f5ad..87d6f07 100644
+index 2d0f5ad..3e58d50 100644
 --- a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
 +++ b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
 @@ -27,6 +27,11 @@ import { ROLE } from '@/lib/roles'
@@ -744,7 +786,7 @@ index 2d0f5ad..87d6f07 100644
  import { channelSchema, type ChannelBalanceDetail } from '../../types'
  import { BalanceCell } from '../channels-columns'
  import { ChannelsProvider } from '../channels-provider'
-@@ -186,3 +191,116 @@ test('a plugin channel whose plugin cannot query a balance shows none and offers
+@@ -186,3 +191,172 @@ test('a plugin channel whose plugin cannot query a balance shows none and offers
    await user.click(badge)
    expect(api.get).not.toHaveBeenCalledWith('/api/channel/update_balance/5')
  })
@@ -763,6 +805,9 @@ index 2d0f5ad..87d6f07 100644
 +  expect(
 +    container.querySelector('[data-slot="balance-custom-components"]')
 +  ).toBeNull()
++  expect(
++    container.querySelector('[data-slot="channel-balance-badges"]')
++  ).not.toBeNull()
 +
 +  const triggers = container.querySelectorAll('[data-slot="tooltip-trigger"]')
 +  const remainingTrigger = triggers.item(triggers.length - 1)
@@ -774,41 +819,84 @@ index 2d0f5ad..87d6f07 100644
 +  ).toBeNull()
 +})
 +
-+test('tags group into grey pills and progress rows show short bar, percent and subtext inline', () => {
++test('valid component JSON hides used/remaining badges and renders tag/progress/text rows', async () => {
++  const success = vi.spyOn(toast, 'success')
++  const user = userEvent.setup()
 +  const channel = {
 +    ...pluginChannel('with-balance'),
 +    other_info: JSON.stringify({
 +      balance_script_message: JSON.stringify([
-+        { type: 'tag', text: '7.9K req' },
-+        { type: 'tag', text: '600.0M' },
++        { type: 'tag', text: '7.9K req', tooltip: '窗口内请求总数' },
++        { type: 'tag', text: '600.0M', color: 'primary' },
 +        { type: 'text', text: '订阅正常', color: 'success' },
-+        { type: 'progress', label: 'Vibe', value: 55, subtext: '4d 9h' },
-+        { type: 'progress', label: 'API', value: 100, mode: 'used' },
++        { type: 'progress', label: 'Vibe', value: 0.55, subText: '4d 9h' },
++        {
++          type: 'progress',
++          label: 'API',
++          value: 1.25,
++          mode: 'used',
++          labelColor: 'info',
++        },
 +      ]),
 +    }),
 +  }
 +  const { container } = renderCell(channel)
 +
 +  const tagBadges = [
-+    screen.getByText('7.9K req').closest('[data-slot="status-badge"]'),
-+    screen.getByText('600.0M').closest('[data-slot="status-badge"]'),
++    screen.getByText('7.9K req').parentElement,
++    screen.getByText('600.0M').parentElement,
 +  ]
 +  expect(tagBadges[0]).not.toBeNull()
 +  expect(tagBadges[0]).toHaveClass('bg-muted')
++  expect(tagBadges[1]).toHaveClass('bg-primary/10')
 +  expect(tagBadges[0]?.parentElement).toBe(tagBadges[1]?.parentElement)
 +  expect(screen.getByText('订阅正常')).toBeVisible()
-+  expect(screen.getByText('Vibe')).toBeVisible()
++  expect(
++    container.querySelector('[data-slot="channel-balance-badges"]')
++  ).toBeNull()
++
++  // label pill default primary vs explicit labelColor
++  const vibeLabelBadge = screen
++    .getByText('Vibe')
++    .closest('[data-slot="status-badge"]')
++  const apiLabelBadge = screen
++    .getByText('API')
++    .closest('[data-slot="status-badge"]')
++  expect(vibeLabelBadge).toHaveClass('bg-primary/10')
++  expect(apiLabelBadge).toHaveClass('bg-info/10')
++
 +  expect(screen.getByText('55%')).toBeVisible()
 +  expect(screen.getByText('4d 9h')).toBeVisible()
++  expect(screen.getByText('125%')).toBeVisible()
 +
 +  const bars = container.querySelectorAll('[data-slot="progress"]')
 +  expect(bars).toHaveLength(2)
 +  expect(bars.item(0)).toHaveClass('w-16')
++  expect(bars.item(0)).toHaveAttribute('aria-valuenow', '0.55')
++  expect(bars.item(0)).toHaveAttribute('aria-valuemax', '1')
 +  expect(bars.item(0)).toHaveClass(
 +    '[&_[data-slot=progress-indicator]]:bg-success'
 +  )
++  // value > 1 displays 125% as text but clamps bar to full (value = max = 1)
++  expect(bars.item(1)).toHaveAttribute('aria-valuenow', '1')
++  expect(bars.item(1)).toHaveAttribute('aria-valuemax', '1')
 +  expect(bars.item(1)).toHaveClass(
 +    '[&_[data-slot=progress-indicator]]:bg-destructive'
++  )
++
++  await user.hover(screen.getByText('7.9K req'))
++  expect(await screen.findByText('窗口内请求总数')).toBeVisible()
++
++  await user.unhover(screen.getByText('7.9K req'))
++  await user.click(await screen.findByRole('button', { name: /Vibe/ }))
++  await waitFor(() =>
++    expect(api.get).toHaveBeenCalledWith(
++      '/api/channel/update_balance/5',
++      expect.anything()
++    )
++  )
++  await waitFor(() =>
++    expect(success).toHaveBeenCalledWith('Balance updated: CN¥88')
 +  )
 +})
 +
@@ -833,18 +921,27 @@ index 2d0f5ad..87d6f07 100644
 +  const parsed = parseBalanceCustomMessage(
 +    JSON.stringify({
 +      balance_script_message: JSON.stringify([
-+        { type: 'progress', label: '自定义', value: 30 },
++        {
++          type: 'progress',
++          label: '自定义',
++          value: 0.3,
++          limit: 100,
++          resetAt: 12345,
++          rightText: 'ignored',
++          subtext: 'ignored',
++        },
 +      ]),
 +    })
 +  )
 +  expect(parsed).toMatchObject({ kind: 'components' })
 +  if (parsed.kind === 'components') {
 +    expect(parsed.items).toHaveLength(1)
-+    expect(parsed.items[0]).toMatchObject({
++    expect(parsed.items[0]).toEqual({
++      key: expect.any(String),
 +      type: 'progress',
 +      label: '自定义',
-+      value: 30,
-+      limit: 100,
++      labelColor: 'primary',
++      value: 0.3,
 +      mode: 'remaining',
 +      color: 'auto',
 +    })
@@ -852,6 +949,7 @@ index 2d0f5ad..87d6f07 100644
 +  expect(formatProgressPercent(55)).toBe('55%')
 +  expect(formatProgressPercent(55.5)).toBe('55.5%')
 +  expect(formatProgressPercent(12.345)).toBe('12.35%')
++  expect(formatProgressPercent(125)).toBe('125%')
 +  expect(resolveBalanceColor('auto', 69, 'used')).toBe('success')
 +  expect(resolveBalanceColor('auto', 70, 'used')).toBe('warning')
 +  expect(resolveBalanceColor('auto', 90, 'used')).toBe('danger')
@@ -946,10 +1044,10 @@ index 2ad50e2..b898a96 100644
      render(
 diff --git a/web/src/features/channels/components/balance-custom-message.tsx b/web/src/features/channels/components/balance-custom-message.tsx
 new file mode 100644
-index 0000000..27100d7
+index 0000000..885fc44
 --- /dev/null
 +++ b/web/src/features/channels/components/balance-custom-message.tsx
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,233 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -968,9 +1066,16 @@ index 0000000..27100d7
 +
 +For commercial licensing, please contact support@quantumnous.com
 +*/
++import { useTranslation } from 'react-i18next'
++
 +import { StatusBadge } from '@/components/status-badge'
 +import { Progress } from '@/components/ui/progress'
-+import { formatTimestampToDate } from '@/lib/format'
++import {
++  Tooltip,
++  TooltipContent,
++  TooltipProvider,
++  TooltipTrigger,
++} from '@/components/ui/tooltip'
 +import { cn } from '@/lib/utils'
 +
 +import {
@@ -1008,6 +1113,15 @@ index 0000000..27100d7
 +  neutral: 'text-muted-foreground',
 +}
 +
++const BADGE_CLASS: Record<ResolvedBalanceColor, string> = {
++  primary: 'bg-primary/10 text-primary',
++  info: 'bg-info/10 text-info',
++  success: 'bg-success/10 text-success',
++  warning: 'bg-warning/10 text-warning',
++  danger: 'bg-destructive/10 text-destructive',
++  neutral: 'bg-muted text-muted-foreground',
++}
++
 +function groupBlocks(items: BalanceCustomComponent[]): DisplayBlock[] {
 +  const blocks: DisplayBlock[] = []
 +  for (const item of items) {
@@ -1025,102 +1139,150 @@ index 0000000..27100d7
 +
 +export function BalanceCustomComponents(props: {
 +  items: BalanceCustomComponent[]
++  onRefresh?: () => void
 +}) {
++  const { t } = useTranslation()
 +  const blocks = groupBlocks(props.items)
 +
 +  return (
-+    <div
-+      data-slot='balance-custom-components'
-+      className='mt-1.5 flex max-w-full flex-col gap-1.5'
-+    >
-+      {blocks.map((block) => {
-+        if (block.kind === 'tags') {
-+          return (
-+            <div key={block.key} className='flex flex-wrap items-center gap-1'>
-+              {block.tags.map((tag) => (
-+                <StatusBadge
-+                  key={tag.key}
-+                  type='badge'
-+                  variant='neutral'
-+                  size='sm'
-+                  copyable={false}
-+                  label={tag.text}
-+                  className={cn(
-+                    'bg-muted h-auto max-w-full rounded-md px-2 py-1 text-xs font-normal',
-+                    TEXT_COLOR_CLASS[tag.color]
-+                  )}
-+                />
-+              ))}
-+            </div>
++    <TooltipProvider delay={100}>
++      <div
++        data-slot='balance-custom-components'
++        className='mt-1.5 flex max-w-full flex-col gap-1.5'
++      >
++        {blocks.map((block) => {
++          if (block.kind === 'tags') {
++            return (
++              <div
++                key={block.key}
++                className='flex flex-wrap items-center gap-1'
++              >
++                {block.tags.map((tag) => {
++                  const badge = (
++                    <StatusBadge
++                      key={tag.key}
++                      type='badge'
++                      variant='neutral'
++                      size='sm'
++                      copyable={false}
++                      label={tag.text}
++                      className={cn(
++                        'h-auto max-w-full rounded-md px-2.5 py-1 text-xs font-normal',
++                        BADGE_CLASS[tag.color]
++                      )}
++                    />
++                  )
++                  if (!tag.tooltip) return badge
++                  return (
++                    <Tooltip key={tag.key}>
++                      <TooltipTrigger render={badge} />
++                      <TooltipContent
++                        side='top'
++                        className='max-w-64 break-words whitespace-pre-wrap'
++                      >
++                        {tag.tooltip}
++                      </TooltipContent>
++                    </Tooltip>
++                  )
++                })}
++              </div>
++            )
++          }
++          const item = block.item
++          if (item.type === 'text') {
++            return (
++              <p
++                key={item.key}
++                className={cn(
++                  'text-xs leading-snug break-words whitespace-pre-wrap',
++                  TEXT_COLOR_CLASS[item.color]
++                )}
++              >
++                {item.text}
++              </p>
++            )
++          }
++          const percent = item.value * 100
++          const barValue = Math.min(1, Math.max(0, item.value))
++          const resolvedColor = resolveBalanceColor(
++            item.color,
++            percent,
++            item.mode
 +          )
-+        }
-+        const item = block.item
-+        if (item.type === 'text') {
-+          return (
-+            <p
-+              key={item.key}
-+              className={cn(
-+                'text-xs leading-snug break-words whitespace-pre-wrap',
-+                TEXT_COLOR_CLASS[item.color]
-+              )}
-+            >
-+              {item.text}
-+            </p>
-+          )
-+        }
-+        const percent = (item.value / item.limit) * 100
-+        const barValue = Math.min(item.limit, Math.max(0, item.value))
-+        const resolvedColor = resolveBalanceColor(
-+          item.color,
-+          percent,
-+          item.mode
-+        )
-+        const rightLabel = item.rightText ?? formatProgressPercent(percent)
-+        let subtext = item.subtext
-+        if (!subtext && item.resetAt && item.resetAt > 0) {
-+          subtext = formatTimestampToDate(item.resetAt)
-+        }
-+        return (
-+          <div
-+            key={item.key}
-+            className='flex max-w-full items-center gap-2 text-xs leading-none'
-+          >
-+            <span
-+              className='text-foreground max-w-24 shrink-0 truncate'
-+              title={item.label}
-+            >
-+              {item.label}
-+            </span>
++          const percentageLabel =
++            item.percentageText ?? formatProgressPercent(percent)
++          const bar = (
 +            <Progress
 +              value={barValue}
-+              max={item.limit}
++              max={1}
 +              aria-label={item.label}
 +              className={cn(
-+                'h-1.5 w-16 shrink-0',
++                'pointer-events-none h-1.5 w-16 shrink-0',
 +                PROGRESS_COLOR_CLASS[resolvedColor]
 +              )}
 +            />
-+            <span
-+              className={cn(
-+                'shrink-0 tabular-nums',
-+                TEXT_COLOR_CLASS[resolvedColor]
-+              )}
++          )
++          return (
++            <div
++              key={item.key}
++              className='flex max-w-full items-center gap-2 text-xs leading-none'
 +            >
-+              {rightLabel}
-+            </span>
-+            {subtext && (
-+              <span className='text-muted-foreground min-w-0 break-words whitespace-pre-wrap'>
-+                {subtext}
++              <StatusBadge
++                type='badge'
++                variant='neutral'
++                size='sm'
++                copyable={false}
++                label={item.label}
++                className={cn(
++                  'h-auto shrink-0 rounded-md px-2 py-0.5 text-xs font-normal',
++                  BADGE_CLASS[item.labelColor]
++                )}
++              />
++              {props.onRefresh ? (
++                <div
++                  role='button'
++                  tabIndex={0}
++                  aria-label={`${item.label} (${t('Click to update balance')})`}
++                  title={t('Click to update balance')}
++                  className='inline-flex w-16 shrink-0 cursor-pointer items-center'
++                  onClick={(event) => {
++                    event.stopPropagation()
++                    props.onRefresh?.()
++                  }}
++                  onKeyDown={(event) => {
++                    if (event.key === 'Enter' || event.key === ' ') {
++                      event.preventDefault()
++                      props.onRefresh?.()
++                    }
++                  }}
++                >
++                  {bar}
++                </div>
++              ) : (
++                bar
++              )}
++              <span
++                className={cn(
++                  'shrink-0 tabular-nums',
++                  TEXT_COLOR_CLASS[resolvedColor]
++                )}
++              >
++                {percentageLabel}
 +              </span>
-+            )}
-+          </div>
-+        )
-+      })}
-+    </div>
++              {item.subText && (
++                <span className='text-muted-foreground min-w-0 break-words whitespace-pre-wrap'>
++                  {item.subText}
++                </span>
++              )}
++            </div>
++          )
++        })}
++      </div>
++    </TooltipProvider>
 +  )
 +}
 diff --git a/web/src/features/channels/components/channels-columns.tsx b/web/src/features/channels/components/channels-columns.tsx
-index 736140e..4e69fe1 100644
+index 736140e..3ff50fc 100644
 --- a/web/src/features/channels/components/channels-columns.tsx
 +++ b/web/src/features/channels/components/channels-columns.tsx
 @@ -89,12 +89,14 @@ import {
@@ -1176,31 +1338,135 @@ index 736140e..4e69fe1 100644
          )
          void queryClient.invalidateQueries({
            queryKey: channelsQueryKeys.lists(),
-@@ -613,6 +625,11 @@ export function BalanceCell({ channel }: { channel: Channel }) {
-           />
-           <TooltipContent className='flex-col items-start'>
-             <p>{remainingTooltipLabel}</p>
-+            {sensitiveVisible && customBalanceMessage.kind === 'text' && (
-+              <p className='max-w-64 text-xs break-words whitespace-pre-wrap'>
-+                {customBalanceMessage.text}
-+              </p>
-+            )}
-             {sensitiveVisible && balanceQueryHint && (
-               <ChannelBalanceDetails
-                 result={detail}
-@@ -624,6 +641,12 @@ export function BalanceCell({ channel }: { channel: Channel }) {
-         </Tooltip>
-       </div>
+@@ -572,57 +584,83 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+     />
+   )
+   const balanceQueryHint = balanceClickable && channel.type !== 57
++  const hasCustomComponents = customBalanceMessage.kind === 'components'
  
-+      {sensitiveVisible && customBalanceMessage.kind === 'components' && (
-+        <div className='-ml-1.5'>
-+          <BalanceCustomComponents items={customBalanceMessage.items} />
+   return (
+     <TooltipProvider>
+-      <div className='-ml-1.5 flex items-center gap-1'>
+-        <Tooltip>
+-          <TooltipTrigger
+-            render={
+-              <StatusBadge
+-                label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
+-                variant='neutral'
+-                size='sm'
+-                copyable={false}
+-                showDot={false}
+-                className='cursor-help'
+-              />
+-            }
+-          />
+-          <TooltipContent>
+-            <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
+-          </TooltipContent>
+-        </Tooltip>
+-        <Tooltip>
+-          <TooltipTrigger
+-            render={
+-              isInferenceChannel ? (
+-                <Button
+-                  variant='ghost'
++      {!hasCustomComponents && (
++        <div
++          data-slot='channel-balance-badges'
++          className='-ml-1.5 flex items-center gap-1'
++        >
++          <Tooltip>
++            <TooltipTrigger
++              render={
++                <StatusBadge
++                  label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
++                  variant='neutral'
+                   size='sm'
+-                  className='h-auto rounded-full p-0'
+-                  aria-haspopup='dialog'
+-                  onClick={handleClickUpdate}
+-                >
+-                  {remainingBadge}
+-                </Button>
+-              ) : (
+-                remainingBadge
+-              )
++                  copyable={false}
++                  showDot={false}
++                  className='cursor-help'
++                />
++              }
++            />
++            <TooltipContent>
++              <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
++            </TooltipContent>
++          </Tooltip>
++          <Tooltip>
++            <TooltipTrigger
++              render={
++                isInferenceChannel ? (
++                  <Button
++                    variant='ghost'
++                    size='sm'
++                    className='h-auto rounded-full p-0'
++                    aria-haspopup='dialog'
++                    onClick={handleClickUpdate}
++                  >
++                    {remainingBadge}
++                  </Button>
++                ) : (
++                  remainingBadge
++                )
++              }
++            />
++            <TooltipContent className='flex-col items-start'>
++              <p>{remainingTooltipLabel}</p>
++              {sensitiveVisible && customBalanceMessage.kind === 'text' && (
++                <p className='max-w-64 text-xs break-words whitespace-pre-wrap'>
++                  {customBalanceMessage.text}
++                </p>
++              )}
++              {sensitiveVisible && balanceQueryHint && (
++                <ChannelBalanceDetails
++                  result={detail}
++                  updatedTime={channel.balance_updated_time}
++                />
++              )}
++              {balanceQueryHint && <p>{t('Click to update balance')}</p>}
++            </TooltipContent>
++          </Tooltip>
 +        </div>
 +      )}
 +
++      {sensitiveVisible && hasCustomComponents && (
++        <div className='-ml-1.5'>
++          <BalanceCustomComponents
++            items={customBalanceMessage.items}
++            onRefresh={
++              balanceClickable
++                ? () => {
++                    void handleClickUpdate()
++                  }
++                : undefined
+             }
+           />
+-          <TooltipContent className='flex-col items-start'>
+-            <p>{remainingTooltipLabel}</p>
+-            {sensitiveVisible && balanceQueryHint && (
+-              <ChannelBalanceDetails
+-                result={detail}
+-                updatedTime={channel.balance_updated_time}
+-              />
+-            )}
+-            {balanceQueryHint && <p>{t('Click to update balance')}</p>}
+-          </TooltipContent>
+-        </Tooltip>
+-      </div>
++        </div>
++      )}
+ 
        <CodexUsageDialog
          open={codexUsageOpen}
-         onOpenChange={setCodexUsageOpen}
 diff --git a/web/src/features/channels/components/dialogs/balance-query-dialog.tsx b/web/src/features/channels/components/dialogs/balance-query-dialog.tsx
 index 370ca26..b467ab0 100644
 --- a/web/src/features/channels/components/dialogs/balance-query-dialog.tsx
@@ -1280,10 +1546,10 @@ index 2043154..31352af 100644
              <ChannelQuickOptions
 diff --git a/web/src/features/channels/components/drawers/sections/balance-script-section.tsx b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
 new file mode 100644
-index 0000000..049b36e
+index 0000000..550279f
 --- /dev/null
 +++ b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,190 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -1390,12 +1656,12 @@ index 0000000..049b36e
 +newapi.debug.log("Balance: $12.34")
 +newapi.debug.log("Weekly: $5.00")
 +newapi.message.set("Plain text shown on hover")
++const label = newapi.env.get("BALANCE_TAG_TEXT") // server env, "" when unset
 +newapi.message.set([
-+  { type: "tag", text: "7.9K req" },
-+  { type: "tag", text: "600.0M" },
-+  { type: "progress", label: "Vibe", value: 55, subtext: "4d 9h" },
-+  { type: "progress", label: "API", value: 100, mode: "used", subtext: "4d 9h" },
-+  { type: "text", text: "Notes...", color: "info" },
++  { type: "tag", text: label || "7.9K req", tooltip: "Requests", color: "primary" },
++  { type: "progress", label: "Vibe", value: 0.55, subText: "4d 9h" },
++  { type: "progress", label: "API", value: 1.25, mode: "used", labelColor: "info" },
++  { type: "text", text: "Notes...", color: "success" },
 +])
 +
 +const resp = newapi.fetch({ url, method, headers, body })
@@ -1415,18 +1681,24 @@ index 0000000..049b36e
 +                      lines. message.set(value) replaces a stored custom message
 +                      (up to 16 KiB): plain text appears in the balance hover
 +                      tooltip. Only a JSON array of component objects renders
-+                      inline: tag (text, color) grey pills, text (text, color)
-+                      lines, and progress (label, value, limit, mode, color,
-+                      rightText, subtext, resetAt) rows showing label, a short
-+                      bar, percentage (trailing .00 omitted) and subtext.
-+                      Progress mode defaults to remaining (auto color danger
-+                      ≤10% left, warning ≤30%, else success) or used (auto
-+                      success &lt;70%, warning 70–90%, danger ≥90%). Colors:
-+                      primary, info, success, warning, danger, neutral. Passing
-+                      an empty string clears the stored message. Scripts run on
-+                      a JavaScript engine without file, process or socket
-+                      access: newapi.fetch() is the only way out, http(s) only.
-+                      A run is limited to 30 seconds, 16 fetches, a 1 MiB
++                      inline and hides the default used/remaining badges: tag
++                      (text, color, tooltip) theme pills with native hover
++                      tooltips, text (text, color) lines, and progress (label,
++                      labelColor, value, mode, color, percentageText, subText)
++                      rows with a colored label pill, a short bar (fixed 0–1
++                      scale, percent = value × 100; values &gt;1 still display
++                      value × 100% while the bar stays full; trailing .00
++                      omitted), percentage and subText. Clicking a bar refreshes
++                      the balance. mode defaults to remaining (auto danger ≤10%,
++                      warning ≤30%, else success) or used (auto success &lt;70%,
++                      warning 70–90%, danger ≥90%). labelColor defaults to
++                      primary. Colors: primary, info, success, warning, danger,
++                      neutral. limit, rightText, subtext and resetAt are not
++                      supported. env.get(key) reads a server environment
++                      variable ("" when unset). Passing an empty string or null
++                      clears the stored message. Scripts have no file or socket
++                      access: newapi.fetch() is the only network path, http(s)
++                      only. A run is limited to 30 seconds, 16 fetches, a 1 MiB
 +                      response body, 72 KiB of messages and 64 KiB of saved
 +                      state. Leave the editor empty to use the default balance
 +                      API.
@@ -1523,10 +1795,10 @@ index 2ee1b69..9f13068 100644
      plugin?.balance === true
 diff --git a/web/src/features/channels/lib/balance-custom-message.ts b/web/src/features/channels/lib/balance-custom-message.ts
 new file mode 100644
-index 0000000..f47a029
+index 0000000..a68b3aa
 --- /dev/null
 +++ b/web/src/features/channels/lib/balance-custom-message.ts
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,226 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -1561,34 +1833,43 @@ index 0000000..f47a029
 +export type BalanceProgressMode = 'remaining' | 'used'
 +
 +export type BalanceCustomComponent =
-+  | { type: 'tag'; key: string; text: string; color: ResolvedBalanceColor }
++  | {
++      type: 'tag'
++      key: string
++      text: string
++      color: ResolvedBalanceColor
++      tooltip?: string
++    }
 +  | { type: 'text'; key: string; text: string; color: ResolvedBalanceColor }
 +  | {
 +      type: 'progress'
 +      key: string
 +      label: string
++      labelColor: ResolvedBalanceColor
 +      value: number
-+      limit: number
 +      mode: BalanceProgressMode
 +      color: BalanceColor
-+      rightText?: string
-+      subtext?: string
-+      resetAt?: number
++      percentageText?: string
++      subText?: string
 +    }
 +
 +type ComponentDraft =
-+  | { type: 'tag'; text: string; color: ResolvedBalanceColor }
++  | {
++      type: 'tag'
++      text: string
++      color: ResolvedBalanceColor
++      tooltip?: string
++    }
 +  | { type: 'text'; text: string; color: ResolvedBalanceColor }
 +  | {
 +      type: 'progress'
 +      label: string
++      labelColor: ResolvedBalanceColor
 +      value: number
-+      limit: number
 +      mode: BalanceProgressMode
 +      color: BalanceColor
-+      rightText?: string
-+      subtext?: string
-+      resetAt?: number
++      percentageText?: string
++      subText?: string
 +    }
 +
 +export type ParsedBalanceMessage =
@@ -1611,9 +1892,9 @@ index 0000000..f47a029
 +}
 +
 +/**
-+ * Resolves a progress bar's color. For auto, remaining mode treats value as
-+ * remaining share (<=10% danger, <=30% warning) while used mode treats it as
-+ * used share (>=90% danger, >=70% warning).
++ * Resolves a progress bar's color from its 0-100 percentage. For auto, remaining
++ * mode treats percent as remaining share (<=10% danger, <=30% warning) while used
++ * mode treats it as used share (>=90% danger, >=70% warning).
 + */
 +export function resolveBalanceColor(
 +  color: BalanceColor,
@@ -1641,52 +1922,58 @@ index 0000000..f47a029
 +  const obj = raw as Record<string, unknown>
 +  if (obj.type === 'tag' || obj.type === 'text') {
 +    if (typeof obj.text !== 'string' || !obj.text) return undefined
-+    return {
++    const draft: ComponentDraft = {
 +      type: obj.type,
 +      text: obj.text,
 +      color: normalizeNamedColor(obj.color) ?? 'neutral',
 +    }
++    if (
++      draft.type === 'tag' &&
++      typeof obj.tooltip === 'string' &&
++      obj.tooltip
++    ) {
++      draft.tooltip = obj.tooltip
++    }
++    return draft
 +  }
 +  if (obj.type !== 'progress') return undefined
 +  if (typeof obj.label !== 'string' || !obj.label) return undefined
 +  if (typeof obj.value !== 'number' || !Number.isFinite(obj.value)) {
 +    return undefined
 +  }
-+  const limit =
-+    typeof obj.limit === 'number' && Number.isFinite(obj.limit) && obj.limit > 0
-+      ? obj.limit
-+      : 100
 +  const item: ComponentDraft = {
 +    type: 'progress',
 +    label: obj.label,
++    labelColor: normalizeNamedColor(obj.labelColor) ?? 'primary',
 +    value: obj.value,
-+    limit,
 +    mode: obj.mode === 'used' ? 'used' : 'remaining',
 +    color:
 +      obj.color === 'auto'
 +        ? 'auto'
 +        : (normalizeNamedColor(obj.color) ?? 'auto'),
 +  }
-+  if (typeof obj.rightText === 'string') item.rightText = obj.rightText
-+  if (typeof obj.subtext === 'string') item.subtext = obj.subtext
-+  if (typeof obj.resetAt === 'number' && Number.isFinite(obj.resetAt)) {
-+    item.resetAt = Math.floor(obj.resetAt)
++  if (typeof obj.percentageText === 'string') {
++    item.percentageText = obj.percentageText
++  }
++  if (typeof obj.subText === 'string' && obj.subText) {
++    item.subText = obj.subText
 +  }
 +  return item
 +}
 +
 +function draftBaseKey(item: ComponentDraft): string {
-+  if (item.type === 'tag' || item.type === 'text') {
-+    return `${item.type}:${item.text}:${item.color}`
++  if (item.type === 'tag') {
++    return `tag:${item.text}:${item.color}:${item.tooltip ?? ''}`
 +  }
++  if (item.type === 'text') return `text:${item.text}:${item.color}`
 +  return [
 +    'progress',
 +    item.label,
++    item.labelColor,
 +    item.value,
-+    item.limit,
 +    item.mode,
-+    item.rightText ?? '',
-+    item.subtext ?? '',
++    item.percentageText ?? '',
++    item.subText ?? '',
 +  ].join(':')
 +}
 +

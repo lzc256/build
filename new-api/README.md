@@ -185,33 +185,63 @@ persists into `channel.other_info.balance_script_message` via
 returned to the admin channel list through `other_info`. Not calling it keeps
 the previous value; a failed run never overwrites it.
 
+### `newapi.env` — Server Environment Variables
+
+| Method | Description |
+|--------|-------------|
+| `env.get(key)` | Reads a server/container environment variable at run time (`os.Getenv`); key is trimmed and unset or blank keys return `""` |
+
+Because it reads `os.Getenv` on each run, setting a variable on the container
+(Docker `-e` / compose `environment`) takes effect after restarting the
+container without rebuilding the image. Use it inside the script to build any
+`tag` / `progress` / `text` component content from runtime configuration.
+
 In the channel balance cell:
 - **Plain (non-JSON) string**: shown only inside the hover tooltip of the
-  remaining balance badge (no inline layout change).
-- **JSON array of component objects** (`[ {...}, ... ]`): rendered inline.
-  Any other valid JSON (single object, `{"components":[...]}`, bare strings in
-  arrays, etc.) or an array with zero valid items falls back to plain hover text.
-  There are no legacy shorthands or field aliases.
+  remaining balance badge; the default used and remaining badges remain.
+- **Valid JSON array of component objects** (`[ {...}, ... ]` with at least one
+  valid item): rendered inline, and the default **Used** and **Remaining**
+  badges are **both hidden**. (When the eye toggle hides sensitive info, inline
+  components are hidden too.)
+- Any other value (non-array valid JSON such as a single object or
+  `{"components":[...]}`, or an array with zero valid items) falls back to plain
+  hover text and keeps the default badges. There are no legacy shorthands or
+  field aliases, and fields are camelCase (`likeThis`).
 
 Component items (up to 20 valid items; invalid items are skipped):
-- `{ "type": "tag", "text": "...", "color"?: Color }` — grey pill badge
-  (`neutral` by default); consecutive `tag` items share a horizontal wrapping row.
+- `{ "type": "tag", "text": "...", "color"?: NamedColor, "tooltip"?: string }`
+  - `text` (required, non-empty) is shown in a colored pill (`neutral` grey by
+    default; named colors use `bg-<token>/10` tint with matching `text-*` color).
+    Consecutive `tag` items share a horizontal wrapping row.
+  - `tooltip` (optional, non-empty string): hovering the pill shows new-api's
+    native `<Tooltip>` popup displaying that text. Omit or leave empty for none.
 - `{ "type": "text", "text": "...", "color"?: Color }` — a plain text line.
-- `{ "type": "progress", "label": "...", "value": number, "limit"?: number = 100, "mode"?: "remaining" | "used", "color"?: Color, "rightText"?: string, "subtext"?: string, "resetAt"?: number }`
-  - Rendered as one row: `label` on the left, a short bar (`w-16`), the percentage
-    (`55%` when `.00`, otherwise `55.5%` etc., up to 2 decimals) in the bar's
-    resolved color, and `subtext` right after it.
-  - `mode`: defaults to `"remaining"` (`value` is the remaining amount/share);
-    set `"used"` when `value` is the used amount/share. Bar fills `value / limit`.
-  - `rightText` overrides the percentage text; `subtext` falls back to
-    `resetAt` (Unix seconds, formatted date) when empty.
+- `{ "type": "progress", "label": "...", "labelColor"?: NamedColor, "value": number, "mode"?: "remaining" | "used", "color"?: Color, "percentageText"?: string, "subText"?: string }`
+  - Rendered as one row: colored `label` pill on the left, a short bar (`w-16`),
+    percentage text (in the resolved bar color), then `subText` (muted text).
+  - `label` (required, non-empty) uses a colored pill; `labelColor` defaults to
+    `"primary"` and accepts `NamedColor` (`bg-<token>/10` with matching `text-*`
+    color). Unknown/missing `labelColor` falls back to `"primary"`.
+  - `value` (required, finite number) is on a fixed **0–1** scale (decimals
+    allowed; `limit` does not exist). Bar fills `clamp(value, 0, 1)` out of `1`
+    (`max=1`). Percentage text is `value * 100` formatted up to 2 decimals with
+    `.00` omitted (`0.55` → `55%`, `0.555` → `55.5%`, `1.25` → `125%`). When
+    `value > 1` the percentage still shows `value * 100` (`125%`) while the bar
+    is full. `percentageText` overrides the percentage string when provided.
+  - `mode` defaults to `"remaining"` (auto color on `value * 100`: `danger`
+    ≤10%, `warning` ≤30%, else `success`); `"used"` uses `success` (<70%),
+    `warning` (70–<90%), `danger` (≥90%). Only exact `"used"` selects `used`.
+  - `subText` is shown right after the percentage. Clicking a progress bar
+    (or pressing Enter/Space on it) triggers channel balance refresh.
+  - **Not supported** (ignored): `limit`, `rightText` (use `percentageText`),
+    `subtext` (use `subText`), `resetAt`, `unit`.
 - `Color` for `progress` defaults to `"auto"` (`"auto"` also accepted):
   - `remaining` mode: `danger` (≤10% left), `warning` (≤30% left), else `success`.
   - `used` mode: `success` (<70% used), `warning` (70–<90%), `danger` (≥90%).
 - Named `Color` values for all types come from new-api's theme tokens:
-  `primary`, `info`, `success`, `warning`, `danger`, `neutral`. For `tag` and
-  `text`, missing or unknown colors default to `neutral` (`"auto"` on tag/text
-  also falls back to `neutral`).
+  `primary`, `info`, `success`, `warning`, `danger`, `neutral` (referred to above
+  as `NamedColor`). For `tag` and `text`, missing or unknown colors default to
+  `neutral` (`"auto"` on tag/text also falls back to `neutral`).
 
 ## JavaScript Environment
 
