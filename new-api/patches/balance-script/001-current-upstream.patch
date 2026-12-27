@@ -1,5 +1,5 @@
 diff --git a/controller/channel-billing.go b/controller/channel-billing.go
-index c736272fd..9236be620 100644
+index c736272..9236be6 100644
 --- a/controller/channel-billing.go
 +++ b/controller/channel-billing.go
 @@ -61,6 +61,7 @@ type channelBalanceResult struct {
@@ -69,7 +69,7 @@ index c736272fd..9236be620 100644
  	report(0, len(enabled))
  
 diff --git a/controller/channel_authz.go b/controller/channel_authz.go
-index 9548e5ff3..ae0049534 100644
+index 9548e5f..ae00495 100644
 --- a/controller/channel_authz.go
 +++ b/controller/channel_authz.go
 @@ -87,6 +87,7 @@ var channelReadOnlyFields = map[string]struct{}{
@@ -81,7 +81,7 @@ index 9548e5ff3..ae0049534 100644
  	"balance_detail":       {},
  }
 diff --git a/controller/channel_balance.go b/controller/channel_balance.go
-index 1d5557acc..44b05212e 100644
+index 1d5557a..44b0521 100644
 --- a/controller/channel_balance.go
 +++ b/controller/channel_balance.go
 @@ -195,7 +195,10 @@ func balanceErrorText(err error, key string) string {
@@ -107,10 +107,10 @@ index 1d5557acc..44b05212e 100644
  	result, err := withBalanceTimeout(func() (channelBalanceResult, error) {
 diff --git a/controller/channel_balance_script.go b/controller/channel_balance_script.go
 new file mode 100644
-index 000000000..8bdcc2a36
+index 0000000..0e9e8f7
 --- /dev/null
 +++ b/controller/channel_balance_script.go
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,497 @@
 +package controller
 +
 +import (
@@ -135,6 +135,7 @@ index 000000000..8bdcc2a36
 +	balanceScriptTimeout      = 30 * time.Second // wall clock cap for a whole run
 +	balanceScriptFetchTimeout = 10 * time.Second // per-request cap inside fetch()
 +	balanceScriptMaxMessage   = 72 * 1024        // collected debug output
++	balanceScriptMaxCustomMsg = 16 * 1024        // newapi.message.set() text stored in other_info
 +	balanceScriptMaxStateLen  = 65536            // saved state
 +	balanceScriptMaxSourceLen = 65536            // script text
 +	balanceScriptMaxBalance   = 1e12             // keeps a stored balance JSON-safe
@@ -143,6 +144,7 @@ index 000000000..8bdcc2a36
 +	balanceScriptMaxRedirects = 3                // redirects followed by fetch()
 +	balanceScriptMaxHeap      = 128 << 20        // retained memory one run may use
 +	balanceScriptScriptName   = "<balance_script>"
++	balanceScriptOtherInfoKey = "balance_script_message"
 +)
 +
 +// updateChannelBalanceScript runs a user-defined JavaScript script that fetches
@@ -153,6 +155,7 @@ index 000000000..8bdcc2a36
 +//	newapi.state.get() / getRaw() / save(value) / saveRaw(string)
 +//	newapi.debug.log(...)  collected as the status message
 +//	newapi.balance.set(n)  required
++//	newapi.message.set(textOrJSON)  replaces the stored channel description
 +//
 +// There is no file, process or socket access: fetch() is the only way out. A
 +// fetch at the channel base URL origin is exempt from the SSRF port/address
@@ -191,11 +194,29 @@ index 000000000..8bdcc2a36
 +		return 0, "", fmt.Errorf("balance script error: newapi.balance.set() was never called")
 +	}
 +
-+	// Atomic update: state first, then balance.
++	// Atomic update: state and custom message first, then balance.
 +	if runtime.hasState {
 +		if err := channel.UpdateBalanceScriptState(runtime.state); err != nil {
 +			return 0, "", fmt.Errorf("failed to save balance script state: %w", err)
 +		}
++	}
++	if runtime.hasCustomMessage {
++		var savedInfo map[string]any
++		_, err := model.UpdateChannelOtherInfo(channel.Id, func(latest *model.Channel) (map[string]any, error) {
++			info := latest.GetOtherInfo()
++			if runtime.customMessage == "" {
++				delete(info, balanceScriptOtherInfoKey)
++			} else {
++				info[balanceScriptOtherInfoKey] = runtime.customMessage
++			}
++			latest.SetOtherInfo(info)
++			savedInfo = info
++			return map[string]any{}, nil
++		})
++		if err != nil {
++			return 0, "", fmt.Errorf("failed to save balance script message: %w", err)
++		}
++		channel.SetOtherInfo(savedInfo)
 +	}
 +	channel.UpdateBalance(runtime.balance)
 +
@@ -214,9 +235,11 @@ index 000000000..8bdcc2a36
 +	state    string
 +	hasState bool
 +
-+	lines      []string
-+	messageLen int
-+	truncated  bool
++	lines            []string
++	messageLen       int
++	truncated        bool
++	customMessage    string
++	hasCustomMessage bool
 +
 +	initErr error
 +	fetches int
@@ -255,6 +278,7 @@ index 000000000..8bdcc2a36
 +			"saveRaw": moejs.NativeFunc(rt.stateSaveRaw),
 +		},
 +		"balance": map[string]any{"set": moejs.NativeFunc(rt.balanceSet)},
++		"message": map[string]any{"set": moejs.NativeFunc(rt.messageSet)},
 +		"debug":   map[string]any{"log": moejs.NativeFunc(rt.debugLog)},
 +		"fetch":   moejs.NativeFunc(rt.fetch),
 +	}); err != nil {
@@ -343,6 +367,37 @@ index 000000000..8bdcc2a36
 +	}
 +	rt.lines = append(rt.lines, line)
 +	rt.messageLen += len(line) + 1
++	return moejs.Undefined(), nil
++}
++
++// messageSet replaces the custom description shown by the channel balance cell.
++// Strings are stored as-is; other JSON-serializable values are encoded as JSON.
++func (rt *balanceScriptRuntime) messageSet(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
++	value := moejs.Arg(args, 0)
++	if value.IsNullish() {
++		rt.customMessage = ""
++		rt.hasCustomMessage = true
++		return moejs.Undefined(), nil
++	}
++	var text string
++	if value.IsString() {
++		s, err := realm.ToString(value)
++		if err != nil {
++			return moejs.Undefined(), err
++		}
++		text = s.GoString()
++	} else {
++		encoded, err := rt.vm.AppendJSON(nil, value)
++		if err != nil {
++			return moejs.Undefined(), realm.TypeError("newapi.message.set() value is not JSON serializable: %s", err)
++		}
++		text = string(encoded)
++	}
++	if len(text) > balanceScriptMaxCustomMsg {
++		return moejs.Undefined(), realm.TypeError("newapi.message.set() value exceeds %d bytes", balanceScriptMaxCustomMsg)
++	}
++	rt.customMessage = text
++	rt.hasCustomMessage = true
 +	return moejs.Undefined(), nil
 +}
 +
@@ -553,8 +608,90 @@ index 000000000..8bdcc2a36
 +	}
 +	return scheme + "://" + net.JoinHostPort(host, port)
 +}
+diff --git a/controller/channel_balance_script_test.go b/controller/channel_balance_script_test.go
+new file mode 100644
+index 0000000..1f8e09d
+--- /dev/null
++++ b/controller/channel_balance_script_test.go
+@@ -0,0 +1,76 @@
++package controller
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestBalanceScriptMessageSetReplacesAndPersists(t *testing.T) {
++	setupSub2APIBalanceTest(t)
++	baseURL := "https://example.com"
++	channel := &model.Channel{
++		Type:    constant.ChannelTypeSub2API,
++		BaseURL: &baseURL,
++		Key:     "sk-test",
++		Name:    "balance-script-message",
++	}
++	channel.SetOtherInfo(map[string]any{"keep": "yes"})
++	require.NoError(t, model.DB.Create(channel).Error)
++
++	storedInfo := func() map[string]any {
++		var fresh model.Channel
++		require.NoError(t, model.DB.First(&fresh, channel.Id).Error)
++		return fresh.GetOtherInfo()
++	}
++
++	balance, message, err := updateChannelBalanceScript(channel, `
++		newapi.message.set("first description");
++		newapi.message.set({windows: [{label: "5h", value: 25}]});
++		newapi.debug.log("debug", 42);
++		newapi.balance.set(12.5);
++	`)
++	require.NoError(t, err)
++	assert.Equal(t, 12.5, balance)
++	assert.Equal(t, "debug 42", message)
++
++	info := storedInfo()
++	assert.Equal(t, "yes", info["keep"])
++	raw, ok := info[balanceScriptOtherInfoKey].(string)
++	require.True(t, ok)
++	var payload map[string]any
++	require.NoError(t, common.Unmarshal([]byte(raw), &payload))
++	assert.NotNil(t, payload["windows"])
++
++	// A run without message.set keeps the previously stored description.
++	_, _, err = updateChannelBalanceScript(channel, `newapi.balance.set(13);`)
++	require.NoError(t, err)
++	assert.Equal(t, raw, storedInfo()[balanceScriptOtherInfoKey])
++
++	// Plain strings are stored verbatim without JSON quoting.
++	_, _, err = updateChannelBalanceScript(channel, `newapi.message.set("plain text 描述"); newapi.balance.set(14);`)
++	require.NoError(t, err)
++	assert.Equal(t, "plain text 描述", storedInfo()[balanceScriptOtherInfoKey])
++
++	// A failed run does not overwrite the last stored description.
++	_, _, err = updateChannelBalanceScript(channel, `newapi.message.set("partial"); throw new Error("boom");`)
++	require.Error(t, err)
++	assert.Equal(t, "plain text 描述", storedInfo()[balanceScriptOtherInfoKey])
++
++	// Oversized values throw instead of silently truncating JSON.
++	_, _, err = updateChannelBalanceScript(channel, `newapi.message.set("a".repeat(17000)); newapi.balance.set(15);`)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "exceeds")
++	assert.Equal(t, "plain text 描述", storedInfo()[balanceScriptOtherInfoKey])
++
++	// Clearing removes only our key from other_info.
++	_, _, err = updateChannelBalanceScript(channel, `newapi.message.set(""); newapi.balance.set(16);`)
++	require.NoError(t, err)
++	info = storedInfo()
++	assert.NotContains(t, info, balanceScriptOtherInfoKey)
++	assert.Equal(t, "yes", info["keep"])
++}
 diff --git a/model/channel.go b/model/channel.go
-index c15f10675..65784f42d 100644
+index 5d3109c..49328fb 100644
 --- a/model/channel.go
 +++ b/model/channel.go
 @@ -41,6 +41,7 @@ type Channel struct {
@@ -579,10 +716,10 @@ index c15f10675..65784f42d 100644
  	var err error
  	err = DB.Delete(channel).Error
 diff --git a/relaykit/dto/channel_settings.go b/relaykit/dto/channel_settings.go
-index bb98a0863..69a7ed60b 100644
+index 2214781..e9d7cfe 100644
 --- a/relaykit/dto/channel_settings.go
 +++ b/relaykit/dto/channel_settings.go
-@@ -118,6 +118,8 @@ const (
+@@ -117,6 +117,8 @@ const (
  )
  
  type ChannelOtherSettings struct {
@@ -591,11 +728,113 @@ index bb98a0863..69a7ed60b 100644
  	AzureResponsesVersion                 string                `json:"azure_responses_version,omitempty"`
  	VertexKeyType                         VertexKeyType         `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
  	VertexProjectID                       string                `json:"vertex_project_id,omitempty"`  // 仅当 vertex_key_type=api_key 时使用；JSON 模式下从 service account 解析
+diff --git a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
+index 2d0f5ad..ef91d62 100644
+--- a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
++++ b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
+@@ -27,6 +27,10 @@ import { ROLE } from '@/lib/roles'
+ import { useAuthStore } from '@/stores/auth-store'
+ 
+ import type { TaskPluginOption } from '../../api'
++import {
++  parseBalanceCustomMessage,
++  resolveBalanceColor,
++} from '../../lib/balance-custom-message'
+ import { channelSchema, type ChannelBalanceDetail } from '../../types'
+ import { BalanceCell } from '../channels-columns'
+ import { ChannelsProvider } from '../channels-provider'
+@@ -186,3 +190,86 @@ test('a plugin channel whose plugin cannot query a balance shows none and offers
+   await user.click(badge)
+   expect(api.get).not.toHaveBeenCalledWith('/api/channel/update_balance/5')
+ })
++
++test('a plain text script message stays in the hover tooltip and renders no inline components', async () => {
++  const user = userEvent.setup()
++  const channel = {
++    ...pluginChannel('with-balance'),
++    other_info: JSON.stringify({
++      balance_script_message: '额度正常，按量计费',
++    }),
++  }
++  const { container } = renderCell(channel)
++
++  expect(screen.queryByText('额度正常，按量计费')).toBeNull()
++  expect(
++    container.querySelector('[data-slot="balance-custom-components"]')
++  ).toBeNull()
++
++  const triggers = container.querySelectorAll('[data-slot="tooltip-trigger"]')
++  const remainingTrigger = triggers.item(triggers.length - 1)
++  expect(remainingTrigger).toBeDefined()
++  await user.hover(remainingTrigger)
++  await screen.findByText('额度正常，按量计费', undefined, { timeout: 3000 })
++  expect(
++    container.querySelector('[data-slot="balance-custom-components"]')
++  ).toBeNull()
++})
++
++test('a JSON script message renders custom inline text and progress bars with theme colors', () => {
++  const channel = {
++    ...pluginChannel('with-balance'),
++    other_info: JSON.stringify({
++      balance_script_message: JSON.stringify({
++        components: [
++          { type: 'text', text: '套餐充足', color: 'success' },
++          { type: 'progress', label: '5h 主窗口', value: 40, color: 'primary' },
++          { type: 'progress', label: '周额度', value: 92 },
++        ],
++      }),
++    }),
++  }
++  const { container } = renderCell(channel)
++
++  expect(screen.getByText('套餐充足')).toBeVisible()
++  expect(screen.getByText('5h 主窗口')).toBeVisible()
++  expect(screen.getByText('周额度')).toBeVisible()
++  const bars = container.querySelectorAll('[data-slot="progress"]')
++  expect(bars).toHaveLength(2)
++  expect(bars[0]).toHaveClass('[&_[data-slot=progress-indicator]]:bg-primary')
++  expect(bars[1]).toHaveClass(
++    '[&_[data-slot=progress-indicator]]:bg-destructive'
++  )
++})
++
++test('non-component JSON falls back to hover text and auto color follows usage thresholds', () => {
++  expect(
++    parseBalanceCustomMessage(
++      JSON.stringify({ balance_script_message: '{"unexpected": 123}' })
++    )
++  ).toEqual({ kind: 'text', text: '{"unexpected": 123}' })
++  const parsed = parseBalanceCustomMessage(
++    JSON.stringify({
++      balance_script_message: JSON.stringify({
++        type: 'progress',
++        label: '自定义',
++        value: 30,
++      }),
++    })
++  )
++  expect(parsed).toMatchObject({ kind: 'components' })
++  if (parsed.kind === 'components') {
++    expect(parsed.items).toHaveLength(1)
++    expect(parsed.items[0]).toMatchObject({
++      type: 'progress',
++      label: '自定义',
++      value: 30,
++      limit: 100,
++      color: 'auto',
++    })
++  }
++  expect(resolveBalanceColor('auto', 69)).toBe('success')
++  expect(resolveBalanceColor('auto', 70)).toBe('warning')
++  expect(resolveBalanceColor('auto', 90)).toBe('danger')
++  expect(resolveBalanceColor('info', 95)).toBe('info')
++})
 diff --git a/web/src/features/channels/components/__tests__/channel-configuration.test.tsx b/web/src/features/channels/components/__tests__/channel-configuration.test.tsx
-index aa20fd106..c6133e83e 100644
+index 43a4d60..478d446 100644
 --- a/web/src/features/channels/components/__tests__/channel-configuration.test.tsx
 +++ b/web/src/features/channels/components/__tests__/channel-configuration.test.tsx
-@@ -1473,7 +1473,7 @@ test('editing opens the shared configuration and omits an unchanged key on updat
+@@ -1544,7 +1544,7 @@ test('editing opens the shared configuration and omits an unchanged key on updat
    expect(await screen.findByDisplayValue('Existing channel')).toBeVisible()
    expect(screen.queryByLabelText('Type *')).not.toBeInTheDocument()
    expect(screen.getByRole('button', { name: 'Change provider' })).toBeVisible()
@@ -604,7 +843,7 @@ index aa20fd106..c6133e83e 100644
    expect(
      screen.getByRole('tab', { name: /Connection & Models/ })
    ).toHaveAccessibleName(/Ready/)
-@@ -1491,6 +1491,32 @@ test('editing opens the shared configuration and omits an unchanged key on updat
+@@ -1562,6 +1562,32 @@ test('editing opens the shared configuration and omits an unchanged key on updat
    expect(put.mock.calls[0]?.[1]).not.toHaveProperty('key')
  })
  
@@ -638,7 +877,7 @@ index aa20fd106..c6133e83e 100644
    editingChannel = { ...editingChannel, type: 55 }
    pluginOptions = [
 diff --git a/web/src/features/channels/components/__tests__/row-actions-query-balance.test.tsx b/web/src/features/channels/components/__tests__/row-actions-query-balance.test.tsx
-index 2ad50e219..b898a9621 100644
+index 2ad50e2..b898a96 100644
 --- a/web/src/features/channels/components/__tests__/row-actions-query-balance.test.tsx
 +++ b/web/src/features/channels/components/__tests__/row-actions-query-balance.test.tsx
 @@ -73,6 +73,14 @@ test.each([
@@ -674,11 +913,167 @@ index 2ad50e219..b898a9621 100644
      })
      const user = userEvent.setup()
      render(
+diff --git a/web/src/features/channels/components/balance-custom-message.tsx b/web/src/features/channels/components/balance-custom-message.tsx
+new file mode 100644
+index 0000000..84d9afe
+--- /dev/null
++++ b/web/src/features/channels/components/balance-custom-message.tsx
+@@ -0,0 +1,124 @@
++/*
++Copyright (C) 2023-2026 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++import { useTranslation } from 'react-i18next'
++
++import { Progress } from '@/components/ui/progress'
++import { toIntlLocale } from '@/i18n/languages'
++import { formatNumber, formatTimestampToDate } from '@/lib/format'
++import { cn } from '@/lib/utils'
++
++import {
++  resolveBalanceColor,
++  type BalanceCustomComponent,
++  type ResolvedBalanceColor,
++} from '../lib/balance-custom-message'
++
++// Only theme tokens defined in src/styles/theme.css are used here. The override
++// is applied on the Progress root, matching system-tasks-table.tsx.
++const PROGRESS_COLOR_CLASS: Record<ResolvedBalanceColor, string> = {
++  primary: '[&_[data-slot=progress-indicator]]:bg-primary',
++  info: '[&_[data-slot=progress-indicator]]:bg-info',
++  success: '[&_[data-slot=progress-indicator]]:bg-success',
++  warning: '[&_[data-slot=progress-indicator]]:bg-warning',
++  danger: '[&_[data-slot=progress-indicator]]:bg-destructive',
++  neutral: '[&_[data-slot=progress-indicator]]:bg-muted-foreground',
++}
++
++const TEXT_COLOR_CLASS: Record<ResolvedBalanceColor, string> = {
++  primary: 'text-primary',
++  info: 'text-info',
++  success: 'text-success',
++  warning: 'text-warning',
++  danger: 'text-destructive',
++  neutral: 'text-muted-foreground',
++}
++
++export function BalanceCustomComponents(props: {
++  items: BalanceCustomComponent[]
++}) {
++  const { t, i18n } = useTranslation()
++  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
++
++  return (
++    <div
++      data-slot='balance-custom-components'
++      className='mt-1.5 flex w-40 max-w-full flex-col gap-1.5'
++    >
++      {props.items.map((item) => {
++        if (item.type === 'text') {
++          return (
++            <p
++              key={item.key}
++              className={cn(
++                'text-xs leading-snug break-words whitespace-pre-wrap',
++                TEXT_COLOR_CLASS[item.color]
++              )}
++            >
++              {item.text}
++            </p>
++          )
++        }
++        const percent = (item.value / item.limit) * 100
++        const barValue = Math.min(item.limit, Math.max(0, item.value))
++        const resolvedColor = resolveBalanceColor(item.color, percent)
++        const label = item.label || t('Limit')
++        let rightLabel =
++          item.rightText ??
++          `${formatNumber(item.value, locale)} / ${formatNumber(item.limit, locale)}`
++        if (item.rightText === undefined) {
++          if (item.unit) {
++            rightLabel += ` ${item.unit}`
++          } else if (item.limit === 100) {
++            rightLabel = `${formatNumber(percent, locale)}%`
++          }
++        }
++        let subtext = item.subtext
++        if (!subtext && item.resetAt && item.resetAt > 0) {
++          subtext = `${t('Reset at:')} ${formatTimestampToDate(item.resetAt)}`
++        }
++        return (
++          <div key={item.key} className='space-y-1'>
++            <div className='flex items-baseline justify-between gap-2 text-xs leading-none'>
++              <span className='text-foreground min-w-0 truncate' title={label}>
++                {label}
++              </span>
++              <span className='text-muted-foreground shrink-0 tabular-nums'>
++                {rightLabel}
++              </span>
++            </div>
++            <Progress
++              value={barValue}
++              max={item.limit}
++              aria-label={label}
++              className={cn(
++                'h-1.5 w-full',
++                PROGRESS_COLOR_CLASS[resolvedColor]
++              )}
++            />
++            {subtext && (
++              <p className='text-muted-foreground text-[11px] leading-tight break-words whitespace-pre-wrap'>
++                {subtext}
++              </p>
++            )}
++          </div>
++        )
++      })}
++    </div>
++  )
++}
 diff --git a/web/src/features/channels/components/channels-columns.tsx b/web/src/features/channels/components/channels-columns.tsx
-index 5eb3dbaa2..445779b17 100644
+index 736140e..4e69fe1 100644
 --- a/web/src/features/channels/components/channels-columns.tsx
 +++ b/web/src/features/channels/components/channels-columns.tsx
-@@ -507,13 +507,19 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+@@ -89,12 +89,14 @@ import {
+   isTagAggregateRow,
+   type TagRow,
+ } from '../lib'
++import { parseBalanceCustomMessage } from '../lib/balance-custom-message'
+ import {
+   formatChannelBalanceSummary,
+   getChannelBalanceUsedPercent,
+ } from '../lib/channel-balance'
+ import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
+ import type { Channel } from '../types'
++import { BalanceCustomComponents } from './balance-custom-message'
+ import { ChannelBalanceDetails } from './channel-balance-details'
+ import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
+ import { TaskPluginChannelBadge } from './channel-type-badge'
+@@ -357,6 +359,10 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+   const usedQuota = channel.used_quota || 0
+   const balanceQueryable = useChannelBalanceQueryable(channel)
+   const detail = channel.balance_detail
++  const customBalanceMessage = useMemo(
++    () => parseBalanceCustomMessage(channel.other_info),
++    [channel.other_info]
++  )
+   const usedPercent = getChannelBalanceUsedPercent(detail?.windows)
+   const ownCurrency =
+     detail?.amount != null &&
+@@ -507,13 +513,19 @@ export function BalanceCell({ channel }: { channel: Channel }) {
        const response = await updateChannelBalance(channel.id)
        if (response.success && response.balance !== undefined) {
          toast.success(
@@ -705,8 +1100,33 @@ index 5eb3dbaa2..445779b17 100644
          )
          void queryClient.invalidateQueries({
            queryKey: channelsQueryKeys.lists(),
+@@ -613,6 +625,11 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+           />
+           <TooltipContent className='flex-col items-start'>
+             <p>{remainingTooltipLabel}</p>
++            {sensitiveVisible && customBalanceMessage.kind === 'text' && (
++              <p className='max-w-64 text-xs break-words whitespace-pre-wrap'>
++                {customBalanceMessage.text}
++              </p>
++            )}
+             {sensitiveVisible && balanceQueryHint && (
+               <ChannelBalanceDetails
+                 result={detail}
+@@ -624,6 +641,12 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+         </Tooltip>
+       </div>
+ 
++      {sensitiveVisible && customBalanceMessage.kind === 'components' && (
++        <div className='-ml-1.5'>
++          <BalanceCustomComponents items={customBalanceMessage.items} />
++        </div>
++      )}
++
+       <CodexUsageDialog
+         open={codexUsageOpen}
+         onOpenChange={setCodexUsageOpen}
 diff --git a/web/src/features/channels/components/dialogs/balance-query-dialog.tsx b/web/src/features/channels/components/dialogs/balance-query-dialog.tsx
-index 370ca2600..b467ab008 100644
+index 370ca26..b467ab0 100644
 --- a/web/src/features/channels/components/dialogs/balance-query-dialog.tsx
 +++ b/web/src/features/channels/components/dialogs/balance-query-dialog.tsx
 @@ -104,7 +104,15 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
@@ -727,7 +1147,7 @@ index 370ca2600..b467ab008 100644
          // Update currentRow immediately with new balance and timestamp
          setCurrentRow({
 diff --git a/web/src/features/channels/components/drawers/channel-configuration.tsx b/web/src/features/channels/components/drawers/channel-configuration.tsx
-index 12afba01b..808fd631f 100644
+index 12afba0..808fd63 100644
 --- a/web/src/features/channels/components/drawers/channel-configuration.tsx
 +++ b/web/src/features/channels/components/drawers/channel-configuration.tsx
 @@ -48,6 +48,7 @@ type ChannelConfigurationProps = {
@@ -761,10 +1181,10 @@ index 12afba01b..808fd631f 100644
          value='routing'
          keepMounted
 diff --git a/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx b/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
-index 6c74caaf6..5f7728a81 100644
+index 2043154..31352af 100644
 --- a/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
 +++ b/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
-@@ -251,6 +251,7 @@ import { PluginCredentialPanel } from './plugin-credential-panel'
+@@ -253,6 +253,7 @@ import { PluginCredentialPanel } from './plugin-credential-panel'
  import {
    ChannelApiAccessSection,
    ChannelAuthSection,
@@ -772,7 +1192,7 @@ index 6c74caaf6..5f7728a81 100644
    ChannelBasicSection,
    ChannelEditorLoadingState,
    ChannelModelsSection,
-@@ -4996,6 +4997,9 @@ export function ChannelMutateDrawer({
+@@ -5041,6 +5042,9 @@ export function ChannelMutateDrawer({
            </>
          }
          models={modelsSection}
@@ -784,10 +1204,10 @@ index 6c74caaf6..5f7728a81 100644
              <ChannelQuickOptions
 diff --git a/web/src/features/channels/components/drawers/sections/balance-script-section.tsx b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
 new file mode 100644
-index 000000000..e02e39e7d
+index 0000000..a6d17b9
 --- /dev/null
 +++ b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,179 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -893,6 +1313,12 @@ index 000000000..e02e39e7d
 +newapi.state.save(saved)
 +newapi.debug.log("Balance: $12.34")
 +newapi.debug.log("Weekly: $5.00")
++newapi.message.set("Plain text shown on hover")
++newapi.message.set([
++  { type: "progress", label: "5h", value: 32 },
++  { type: "progress", label: "7d", value: 18, color: "success", subtext: "2d 后重置" },
++  { type: "text", text: "订阅正常", color: "success" },
++])
 +
 +const resp = newapi.fetch({ url, method, headers, body })
 +// -> { status, headers, body }; http(s) only, 1 MiB body cap`}
@@ -908,12 +1334,21 @@ index 000000000..e02e39e7d
 +                      provider. balance.set() sets the numeric result;
 +                      state.get()/save() persists JSON between runs. debug.log()
 +                      returns a message; multiple calls are shown on separate
-+                      lines. Scripts run on a JavaScript engine without file,
-+                      process or socket access: newapi.fetch() is the only way
-+                      out, http(s) only. A run is limited to 30 seconds, 16
-+                      fetches, a 1 MiB response body, 72 KiB of messages and
-+                      64 KiB of saved state. Leave the editor empty to use the
-+                      default balance API.
++                      lines. message.set(value) replaces a stored custom message
++                      (up to 16 KiB): plain text appears in the balance hover
++                      tooltip; a JSON array (or an object with a components
++                      array) of text (text, color) and progress (label, value,
++                      limit, color, rightText, subtext, resetAt) components
++                      renders inline. Color defaults to auto (used ratio &lt;70%
++                      success, 70–90% warning, ≥90% danger); other colors:
++                      primary, info, success, warning, danger, neutral. Passing
++                      an empty string clears the stored message. Scripts run on
++                      a JavaScript engine without file, process or socket
++                      access: newapi.fetch() is the only way out, http(s) only.
++                      A run is limited to 30 seconds, 16 fetches, a 1 MiB
++                      response body, 72 KiB of messages and 64 KiB of saved
++                      state. Leave the editor empty to use the default balance
++                      API.
 +                    </p>
 +                  </section>
 +                </div>
@@ -953,7 +1388,7 @@ index 000000000..e02e39e7d
 +  )
 +}
 diff --git a/web/src/features/channels/components/drawers/sections/index.ts b/web/src/features/channels/components/drawers/sections/index.ts
-index ce62a583d..37df465dd 100644
+index ce62a58..37df465 100644
 --- a/web/src/features/channels/components/drawers/sections/index.ts
 +++ b/web/src/features/channels/components/drawers/sections/index.ts
 @@ -22,3 +22,4 @@ export * from './channel-auth-section'
@@ -962,7 +1397,7 @@ index ce62a583d..37df465dd 100644
  export * from './channel-models-section'
 +export * from './balance-script-section'
 diff --git a/web/src/features/channels/hooks/use-task-plugin-option.ts b/web/src/features/channels/hooks/use-task-plugin-option.ts
-index 2ee1b6944..9f1306882 100644
+index 2ee1b69..9f13068 100644
 --- a/web/src/features/channels/hooks/use-task-plugin-option.ts
 +++ b/web/src/features/channels/hooks/use-task-plugin-option.ts
 @@ -28,7 +28,10 @@ import { useAuthStore } from '@/stores/auth-store'
@@ -1005,8 +1440,221 @@ index 2ee1b6944..9f1306882 100644
      channel.type !== CHANNEL_TYPE_TASK_PLUGIN ||
      !canBind ||
      plugin?.balance === true
+diff --git a/web/src/features/channels/lib/balance-custom-message.ts b/web/src/features/channels/lib/balance-custom-message.ts
+new file mode 100644
+index 0000000..2c2c5df
+--- /dev/null
++++ b/web/src/features/channels/lib/balance-custom-message.ts
+@@ -0,0 +1,207 @@
++/*
++Copyright (C) 2023-2026 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++export const BALANCE_SCRIPT_MESSAGE_KEY = 'balance_script_message'
++const MAX_COMPONENTS = 20
++
++export type BalanceColor =
++  | 'auto'
++  | 'primary'
++  | 'info'
++  | 'success'
++  | 'warning'
++  | 'danger'
++  | 'neutral'
++
++export type ResolvedBalanceColor = Exclude<BalanceColor, 'auto'>
++
++export type BalanceCustomComponent =
++  | { type: 'text'; key: string; text: string; color: ResolvedBalanceColor }
++  | {
++      type: 'progress'
++      key: string
++      label?: string
++      value: number
++      limit: number
++      unit?: string
++      color: BalanceColor
++      rightText?: string
++      subtext?: string
++      resetAt?: number
++    }
++
++type ComponentDraft =
++  | { type: 'text'; text: string; color: ResolvedBalanceColor }
++  | {
++      type: 'progress'
++      label?: string
++      value: number
++      limit: number
++      unit?: string
++      color: BalanceColor
++      rightText?: string
++      subtext?: string
++      resetAt?: number
++    }
++
++export type ParsedBalanceMessage =
++  | { kind: 'none' }
++  | { kind: 'text'; text: string }
++  | { kind: 'components'; items: BalanceCustomComponent[] }
++
++const NAMED_COLORS: readonly ResolvedBalanceColor[] = [
++  'primary',
++  'info',
++  'success',
++  'warning',
++  'danger',
++  'neutral',
++]
++
++function normalizeNamedColor(value: unknown): ResolvedBalanceColor | undefined {
++  if (typeof value !== 'string') return undefined
++  return NAMED_COLORS.find((color) => color === value)
++}
++
++/** Resolves a progress bar's color; omitted/auto follows the used ratio. */
++export function resolveBalanceColor(
++  color: BalanceColor,
++  usedPercent: number
++): ResolvedBalanceColor {
++  if (color !== 'auto') return color
++  if (usedPercent >= 90) return 'danger'
++  if (usedPercent >= 70) return 'warning'
++  return 'success'
++}
++
++function parseComponent(raw: unknown): ComponentDraft | undefined {
++  if (typeof raw === 'string') {
++    if (!raw) return undefined
++    return { type: 'text', text: raw, color: 'neutral' }
++  }
++  if (!raw || typeof raw !== 'object') return undefined
++  const obj = raw as Record<string, unknown>
++  if (obj.type === 'text') {
++    let text = ''
++    if (typeof obj.text === 'string') {
++      text = obj.text
++    } else if (typeof obj.label === 'string') {
++      text = obj.label
++    }
++    if (!text) return undefined
++    return {
++      type: 'text',
++      text,
++      color: normalizeNamedColor(obj.color) ?? 'neutral',
++    }
++  }
++  if (obj.type !== 'progress') return undefined
++  if (typeof obj.value !== 'number' || !Number.isFinite(obj.value)) {
++    return undefined
++  }
++  const limit =
++    typeof obj.limit === 'number' && Number.isFinite(obj.limit) && obj.limit > 0
++      ? obj.limit
++      : 100
++  const item: ComponentDraft = {
++    type: 'progress',
++    value: obj.value,
++    limit,
++    color:
++      obj.color === 'auto'
++        ? 'auto'
++        : (normalizeNamedColor(obj.color) ?? 'auto'),
++  }
++  if (typeof obj.label === 'string' && obj.label) item.label = obj.label
++  if (typeof obj.unit === 'string' && obj.unit) item.unit = obj.unit
++  if (typeof obj.rightText === 'string') item.rightText = obj.rightText
++  if (typeof obj.subtext === 'string') item.subtext = obj.subtext
++  if (typeof obj.resetAt === 'number' && Number.isFinite(obj.resetAt)) {
++    item.resetAt = Math.floor(obj.resetAt)
++  }
++  return item
++}
++
++function draftBaseKey(item: ComponentDraft): string {
++  if (item.type === 'text') return `text:${item.text}:${item.color}`
++  return [
++    'progress',
++    item.label ?? '',
++    item.value,
++    item.limit,
++    item.rightText ?? '',
++    item.subtext ?? '',
++  ].join(':')
++}
++
++/**
++ * Reads `other_info.balance_script_message`. Plain strings stay hover text;
++ * only JSON component descriptions become inline components.
++ */
++export function parseBalanceCustomMessage(
++  otherInfoRaw: string | undefined
++): ParsedBalanceMessage {
++  if (!otherInfoRaw) return { kind: 'none' }
++  let otherInfo: unknown
++  try {
++    otherInfo = JSON.parse(otherInfoRaw)
++  } catch {
++    return { kind: 'none' }
++  }
++  if (!otherInfo || typeof otherInfo !== 'object') return { kind: 'none' }
++  const raw = (otherInfo as Record<string, unknown>)[BALANCE_SCRIPT_MESSAGE_KEY]
++  if (typeof raw !== 'string' || !raw.trim()) return { kind: 'none' }
++
++  let parsed: unknown
++  try {
++    parsed = JSON.parse(raw)
++  } catch {
++    return { kind: 'text', text: raw }
++  }
++  if (!parsed || typeof parsed !== 'object') {
++    return { kind: 'text', text: raw }
++  }
++
++  let candidates: unknown[]
++  if (Array.isArray(parsed)) {
++    candidates = parsed
++  } else if (Array.isArray((parsed as Record<string, unknown>).components)) {
++    candidates = (parsed as Record<string, unknown>).components as unknown[]
++  } else {
++    candidates = [parsed]
++  }
++
++  const items: BalanceCustomComponent[] = []
++  const usedKeys = new Set<string>()
++  for (const candidate of candidates) {
++    if (items.length >= MAX_COMPONENTS) break
++    const draft = parseComponent(candidate)
++    if (!draft) continue
++    const baseKey = draftBaseKey(draft)
++    let key = baseKey
++    let suffix = 2
++    while (usedKeys.has(key)) {
++      key = `${baseKey}#${suffix}`
++      suffix += 1
++    }
++    usedKeys.add(key)
++    items.push({ ...draft, key })
++  }
++  if (items.length === 0) return { kind: 'text', text: raw }
++  return { kind: 'components', items }
++}
 diff --git a/web/src/features/channels/lib/channel-configuration.ts b/web/src/features/channels/lib/channel-configuration.ts
-index d044a45d8..ed9a44af4 100644
+index d044a45..ed9a44a 100644
 --- a/web/src/features/channels/lib/channel-configuration.ts
 +++ b/web/src/features/channels/lib/channel-configuration.ts
 @@ -36,6 +36,7 @@ export type ChannelProviderTarget =
@@ -1042,7 +1690,7 @@ index d044a45d8..ed9a44af4 100644
      request: 'idle',
      other: 'idle',
 diff --git a/web/src/features/channels/lib/channel-form.ts b/web/src/features/channels/lib/channel-form.ts
-index 69ae40871..191217713 100644
+index 75768c7..81f227c 100644
 --- a/web/src/features/channels/lib/channel-form.ts
 +++ b/web/src/features/channels/lib/channel-form.ts
 @@ -308,6 +308,7 @@ export const channelFormSchema = z
@@ -1053,7 +1701,7 @@ index 69ae40871..191217713 100644
    })
    .superRefine((data, ctx) => {
      if (
-@@ -508,6 +509,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
+@@ -512,6 +513,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
    plugin_config: {},
    plugin_routes: {},
    plugin_config_draft: null,
@@ -1061,7 +1709,7 @@ index 69ae40871..191217713 100644
  }
  
  // ============================================================================
-@@ -595,6 +597,7 @@ export function transformChannelToFormDefaults(
+@@ -599,6 +601,7 @@ export function transformChannelToFormDefaults(
    let advancedCustom = ''
    let pluginConfig: Record<string, unknown> = {}
    let pluginRoutes: Record<string, boolean> = {}
@@ -1069,7 +1717,7 @@ index 69ae40871..191217713 100644
  
    if (channel.settings) {
      try {
-@@ -638,6 +641,7 @@ export function transformChannelToFormDefaults(
+@@ -642,6 +645,7 @@ export function transformChannelToFormDefaults(
            )
          )
        }
@@ -1077,7 +1725,7 @@ index 69ae40871..191217713 100644
      } catch (error) {
        // eslint-disable-next-line no-console
        console.error('Failed to parse channel settings:', error)
-@@ -696,6 +700,7 @@ export function transformChannelToFormDefaults(
+@@ -700,6 +704,7 @@ export function transformChannelToFormDefaults(
      plugin_config: pluginConfig,
      plugin_routes: pluginRoutes,
      plugin_config_draft: null,
@@ -1085,7 +1733,7 @@ index 69ae40871..191217713 100644
    }
  }
  
-@@ -925,6 +930,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
+@@ -929,6 +934,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
      delete settingsObj.plugin_routes
    }
  
@@ -1100,10 +1748,10 @@ index 69ae40871..191217713 100644
  }
  
 diff --git a/web/src/features/channels/types.ts b/web/src/features/channels/types.ts
-index 82ee508da..9c255224e 100644
+index 0819492..797de70 100644
 --- a/web/src/features/channels/types.ts
 +++ b/web/src/features/channels/types.ts
-@@ -152,6 +152,7 @@ export interface ChannelOtherSettings {
+@@ -153,6 +153,7 @@ export interface ChannelOtherSettings {
    advanced_custom?: AdvancedCustomConfig
    /** The values of the bound plugin's channel settings (type 61). */
    plugin_config?: Record<string, unknown>
