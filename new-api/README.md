@@ -194,9 +194,12 @@ In the channel balance cell:
 
 Components (up to 20 items, custom labels of any name):
 - `{ type: "text", text: "...", color? }` (a bare string item also works)
-- `{ type: "progress", label?: "...", value: number, limit?: number = 100, unit?: string, color?, rightText?: string, subtext?: string, resetAt?: number }`
-  - `color`: defaults to `"auto"` when omitted or `"auto"`; auto picks new-api's
-    semantic `success` (<70% used), `warning` (70–89%) or `danger` (≥90%).
+- `{ type: "progress", label?: "...", value: number, limit?: number = 100, mode?: "remaining" | "used", unit?: string, color?, rightText?: string, subtext?: string, resetAt?: number }`
+  - `mode`: defaults to `"remaining"` (`value` is the remaining amount/share);
+    set `"used"` when `value` is the used amount/share. The bar fills `value / limit`.
+  - `color`: defaults to `"auto"` when omitted or `"auto"`. Auto thresholds mirror:
+    - `remaining` mode: `danger` (≤10% left), `warning` (≤30% left), else `success`.
+    - `used` mode: `success` (<70% used), `warning` (70–<90%), `danger` (≥90%).
   - Named colors come from new-api's built-in theme tokens (no custom CSS):
     `primary` (progress default), `info`, `success`, `warning`, `danger` and `neutral`.
   - `rightText` overrides the right-hand value label (default `value / limit` or

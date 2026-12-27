@@ -729,7 +729,7 @@ index 2214781..e9d7cfe 100644
  	VertexKeyType                         VertexKeyType         `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
  	VertexProjectID                       string                `json:"vertex_project_id,omitempty"`  // 仅当 vertex_key_type=api_key 时使用；JSON 模式下从 service account 解析
 diff --git a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
-index 2d0f5ad..ef91d62 100644
+index 2d0f5ad..427340e 100644
 --- a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
 +++ b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
 @@ -27,6 +27,10 @@ import { ROLE } from '@/lib/roles'
@@ -743,7 +743,7 @@ index 2d0f5ad..ef91d62 100644
  import { channelSchema, type ChannelBalanceDetail } from '../../types'
  import { BalanceCell } from '../channels-columns'
  import { ChannelsProvider } from '../channels-provider'
-@@ -186,3 +190,86 @@ test('a plugin channel whose plugin cannot query a balance shows none and offers
+@@ -186,3 +190,93 @@ test('a plugin channel whose plugin cannot query a balance shows none and offers
    await user.click(badge)
    expect(api.get).not.toHaveBeenCalledWith('/api/channel/update_balance/5')
  })
@@ -781,7 +781,8 @@ index 2d0f5ad..ef91d62 100644
 +        components: [
 +          { type: 'text', text: '套餐充足', color: 'success' },
 +          { type: 'progress', label: '5h 主窗口', value: 40, color: 'primary' },
-+          { type: 'progress', label: '周额度', value: 92 },
++          { type: 'progress', label: '周额度', value: 92, mode: 'used' },
++          { type: 'progress', label: '剩余窗口', value: 20 },
 +        ],
 +      }),
 +    }),
@@ -792,11 +793,12 @@ index 2d0f5ad..ef91d62 100644
 +  expect(screen.getByText('5h 主窗口')).toBeVisible()
 +  expect(screen.getByText('周额度')).toBeVisible()
 +  const bars = container.querySelectorAll('[data-slot="progress"]')
-+  expect(bars).toHaveLength(2)
++  expect(bars).toHaveLength(3)
 +  expect(bars[0]).toHaveClass('[&_[data-slot=progress-indicator]]:bg-primary')
 +  expect(bars[1]).toHaveClass(
 +    '[&_[data-slot=progress-indicator]]:bg-destructive'
 +  )
++  expect(bars[2]).toHaveClass('[&_[data-slot=progress-indicator]]:bg-warning')
 +})
 +
 +test('non-component JSON falls back to hover text and auto color follows usage thresholds', () => {
@@ -822,13 +824,18 @@ index 2d0f5ad..ef91d62 100644
 +      label: '自定义',
 +      value: 30,
 +      limit: 100,
++      mode: 'remaining',
 +      color: 'auto',
 +    })
 +  }
-+  expect(resolveBalanceColor('auto', 69)).toBe('success')
-+  expect(resolveBalanceColor('auto', 70)).toBe('warning')
-+  expect(resolveBalanceColor('auto', 90)).toBe('danger')
-+  expect(resolveBalanceColor('info', 95)).toBe('info')
++  expect(resolveBalanceColor('auto', 69, 'used')).toBe('success')
++  expect(resolveBalanceColor('auto', 70, 'used')).toBe('warning')
++  expect(resolveBalanceColor('auto', 90, 'used')).toBe('danger')
++  expect(resolveBalanceColor('auto', 5)).toBe('danger')
++  expect(resolveBalanceColor('auto', 10)).toBe('danger')
++  expect(resolveBalanceColor('auto', 20)).toBe('warning')
++  expect(resolveBalanceColor('auto', 50)).toBe('success')
++  expect(resolveBalanceColor('info', 5)).toBe('info')
 +})
 diff --git a/web/src/features/channels/components/__tests__/channel-configuration.test.tsx b/web/src/features/channels/components/__tests__/channel-configuration.test.tsx
 index 43a4d60..478d446 100644
@@ -915,10 +922,10 @@ index 2ad50e2..b898a96 100644
      render(
 diff --git a/web/src/features/channels/components/balance-custom-message.tsx b/web/src/features/channels/components/balance-custom-message.tsx
 new file mode 100644
-index 0000000..84d9afe
+index 0000000..00044ca
 --- /dev/null
 +++ b/web/src/features/channels/components/balance-custom-message.tsx
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,128 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -997,7 +1004,11 @@ index 0000000..84d9afe
 +        }
 +        const percent = (item.value / item.limit) * 100
 +        const barValue = Math.min(item.limit, Math.max(0, item.value))
-+        const resolvedColor = resolveBalanceColor(item.color, percent)
++        const resolvedColor = resolveBalanceColor(
++          item.color,
++          percent,
++          item.mode
++        )
 +        const label = item.label || t('Limit')
 +        let rightLabel =
 +          item.rightText ??
@@ -1204,10 +1215,10 @@ index 2043154..31352af 100644
              <ChannelQuickOptions
 diff --git a/web/src/features/channels/components/drawers/sections/balance-script-section.tsx b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
 new file mode 100644
-index 0000000..a6d17b9
+index 0000000..f73b4b3
 --- /dev/null
 +++ b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,181 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -1315,8 +1326,8 @@ index 0000000..a6d17b9
 +newapi.debug.log("Weekly: $5.00")
 +newapi.message.set("Plain text shown on hover")
 +newapi.message.set([
-+  { type: "progress", label: "5h", value: 32 },
-+  { type: "progress", label: "7d", value: 18, color: "success", subtext: "2d 后重置" },
++  { type: "progress", label: "5h 剩余", value: 68 }, // mode defaults to remaining
++  { type: "progress", label: "7d 已用", value: 18, mode: "used", color: "success" },
 +  { type: "text", text: "订阅正常", color: "success" },
 +])
 +
@@ -1338,17 +1349,19 @@ index 0000000..a6d17b9
 +                      (up to 16 KiB): plain text appears in the balance hover
 +                      tooltip; a JSON array (or an object with a components
 +                      array) of text (text, color) and progress (label, value,
-+                      limit, color, rightText, subtext, resetAt) components
-+                      renders inline. Color defaults to auto (used ratio &lt;70%
-+                      success, 70–90% warning, ≥90% danger); other colors:
-+                      primary, info, success, warning, danger, neutral. Passing
-+                      an empty string clears the stored message. Scripts run on
-+                      a JavaScript engine without file, process or socket
-+                      access: newapi.fetch() is the only way out, http(s) only.
-+                      A run is limited to 30 seconds, 16 fetches, a 1 MiB
-+                      response body, 72 KiB of messages and 64 KiB of saved
-+                      state. Leave the editor empty to use the default balance
-+                      API.
++                      limit, mode, color, rightText, subtext, resetAt)
++                      components renders inline. Progress mode defaults to
++                      remaining (value is remaining share; auto color danger
++                      ≤10%, warning ≤30%, else success) or used (value is used
++                      share; auto color success &lt;70%, warning 70–90%, danger
++                      ≥90%). Other colors: primary, info, success, warning,
++                      danger, neutral. Passing an empty string clears the stored
++                      message. Scripts run on a JavaScript engine without file,
++                      process or socket access: newapi.fetch() is the only way
++                      out, http(s) only. A run is limited to 30 seconds, 16
++                      fetches, a 1 MiB response body, 72 KiB of messages and 64
++                      KiB of saved state. Leave the editor empty to use the
++                      default balance API.
 +                    </p>
 +                  </section>
 +                </div>
@@ -1442,10 +1455,10 @@ index 2ee1b69..9f13068 100644
      plugin?.balance === true
 diff --git a/web/src/features/channels/lib/balance-custom-message.ts b/web/src/features/channels/lib/balance-custom-message.ts
 new file mode 100644
-index 0000000..2c2c5df
+index 0000000..90ff509
 --- /dev/null
 +++ b/web/src/features/channels/lib/balance-custom-message.ts
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,223 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -1478,6 +1491,8 @@ index 0000000..2c2c5df
 +
 +export type ResolvedBalanceColor = Exclude<BalanceColor, 'auto'>
 +
++export type BalanceProgressMode = 'remaining' | 'used'
++
 +export type BalanceCustomComponent =
 +  | { type: 'text'; key: string; text: string; color: ResolvedBalanceColor }
 +  | {
@@ -1486,6 +1501,7 @@ index 0000000..2c2c5df
 +      label?: string
 +      value: number
 +      limit: number
++      mode: BalanceProgressMode
 +      unit?: string
 +      color: BalanceColor
 +      rightText?: string
@@ -1500,6 +1516,7 @@ index 0000000..2c2c5df
 +      label?: string
 +      value: number
 +      limit: number
++      mode: BalanceProgressMode
 +      unit?: string
 +      color: BalanceColor
 +      rightText?: string
@@ -1526,14 +1543,24 @@ index 0000000..2c2c5df
 +  return NAMED_COLORS.find((color) => color === value)
 +}
 +
-+/** Resolves a progress bar's color; omitted/auto follows the used ratio. */
++/**
++ * Resolves a progress bar's color. For auto, remaining mode treats value as
++ * remaining share (<=10% danger, <=30% warning) while used mode treats it as
++ * used share (>=90% danger, >=70% warning).
++ */
 +export function resolveBalanceColor(
 +  color: BalanceColor,
-+  usedPercent: number
++  valuePercent: number,
++  mode: BalanceProgressMode = 'remaining'
 +): ResolvedBalanceColor {
 +  if (color !== 'auto') return color
-+  if (usedPercent >= 90) return 'danger'
-+  if (usedPercent >= 70) return 'warning'
++  if (mode === 'used') {
++    if (valuePercent >= 90) return 'danger'
++    if (valuePercent >= 70) return 'warning'
++    return 'success'
++  }
++  if (valuePercent <= 10) return 'danger'
++  if (valuePercent <= 30) return 'warning'
 +  return 'success'
 +}
 +
@@ -1570,6 +1597,7 @@ index 0000000..2c2c5df
 +    type: 'progress',
 +    value: obj.value,
 +    limit,
++    mode: obj.mode === 'used' ? 'used' : 'remaining',
 +    color:
 +      obj.color === 'auto'
 +        ? 'auto'
@@ -1592,6 +1620,7 @@ index 0000000..2c2c5df
 +    item.label ?? '',
 +    item.value,
 +    item.limit,
++    item.mode,
 +    item.rightText ?? '',
 +    item.subtext ?? '',
 +  ].join(':')
