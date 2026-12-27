@@ -29,9 +29,20 @@ CARTSTOCK="$WEB/utils/cartStock.ts"
 USECART="$WEB/composables/useCart.ts"
 USECHECKOUT="$WEB/composables/useCheckout.ts"
 
-for f in "$CART" "$DETAIL" "$QUICK" "$CARTSTOCK" "$USECART" "$USECHECKOUT"; do
+for f in "$CART" "$DETAIL" "$QUICK" "$CARTSTOCK" "$USECART" "$USECHECKOUT" "$WEB/utils/publicStock.ts"; do
     [ -f "$f" ] || die "missing file: $f"
 done
+
+# 新版上游已原生支持 auto 库存 -1（不限库存）：normalizeAutoStock 保留 -1，
+# useCart / useCheckout 直接走 resolveAutoStockLimit，cart.ts 也保留 -1。
+if grep -q 'export const resolveAutoStockLimit' "$WEB/utils/publicStock.ts" \
+    && grep -q 'export const normalizeAutoStock' "$WEB/utils/publicStock.ts" \
+    && grep -q 'skuAutoStockAvailable: normalizeAutoStock(sku?.auto_stock_available)' "$DETAIL" \
+    && grep -q 'resolveAutoStockLimit(item.skuAutoStockAvailable)' "$USECART" \
+    && grep -q 'resolveAutoStockLimit(item.skuAutoStockAvailable)' "$USECHECKOUT"; then
+    echo "loop-card-secret/005: upstream natively handles unlimited auto stock (-1), skipping legacy edits"
+    exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 1. stores/cart.ts:保留 -1（与 skuManualStockTotal / skuUpstreamStock 一致）

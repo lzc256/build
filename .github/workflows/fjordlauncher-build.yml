@@ -89,27 +89,33 @@ jobs:
     needs: check-update
     if: needs.check-update.outputs.should_build == 'true'
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           # macOS arm64 (test phase: enabled)
           - os: macos-15
             artifact-name: macOS-arm64
-            cmake-preset: macos
+            launcher-artifact: macOS-Qt6
+            cmake-preset: ci
+            vcpkg-triplet: arm64-osx
             qt-version: 6.9.3
             artifact-key: mac_arm64_zip
 
           # Linux x86_64 (test phase: enabled)
           - os: ubuntu-24.04
             artifact-name: Linux-x86_64
-            cmake-preset: linux
+            launcher-artifact: Linux-Qt6
+            cmake-preset: ci
+            vcpkg-triplet: x64-linux
             qt-version: 6.10.2
             artifact-key: linux_x86_64_appimage
 
           # Windows MSVC x86_64 (test phase: enabled)
           - os: windows-2022
             artifact-name: Windows-MSVC-x86_64
-            cmake-preset: windows_msvc
+            launcher-artifact: Windows-MSVC-Qt6
+            cmake-preset: ci
+            vcpkg-triplet: x64-windows
             qt-version: 6.10.2
             artifact-key: windows_msvc_x86_64
 
@@ -120,10 +126,11 @@ jobs:
         shell: bash
 
     env:
-      ARTIFACT_NAME: ${{ matrix.artifact-name }}-Qt6
+      ARTIFACT_NAME: ${{ matrix.launcher-artifact }}
       BUILD_PLATFORM: official
       BUILD_TYPE: Release
       CMAKE_PRESET: ${{ matrix.cmake-preset }}
+      VCPKG_TRIPLET: ${{ matrix.vcpkg-triplet }}
 
     steps:
       - name: Check if artifact is enabled
@@ -233,8 +240,8 @@ jobs:
         run: |
           echo "JAVA_HOME=$(/usr/libexec/java_home -v 17)" >> "$GITHUB_ENV"
 
-      - name: Setup vcpkg environment (macOS/Windows MSVC)
-        if: steps.check-enabled.outputs.enabled == 'true' && (runner.os == 'macOS' || (runner.os == 'Windows' && matrix.cmake-preset == 'windows_msvc'))
+      - name: Setup vcpkg environment
+        if: steps.check-enabled.outputs.enabled == 'true'
         run: |
           echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
 
@@ -267,7 +274,12 @@ jobs:
         if: steps.check-enabled.outputs.enabled == 'true'
         run: |
           cd fjordlauncher-src
-          cmake --preset "$CMAKE_PRESET"
+          if [ -f "$QT_ROOT_DIR/lib/cmake/Qt6/Qt6Config.cmake" ]; then
+            export Qt6_DIR="$QT_ROOT_DIR/lib/cmake/Qt6"
+          else
+            export Qt6_DIR="$QT_ROOT_DIR"
+          fi
+          cmake --preset "$CMAKE_PRESET" -D VCPKG_HOST_TRIPLET="$VCPKG_TRIPLET" -D VCPKG_TARGET_TRIPLET="$VCPKG_TRIPLET"
 
       - name: Build
         if: steps.check-enabled.outputs.enabled == 'true'

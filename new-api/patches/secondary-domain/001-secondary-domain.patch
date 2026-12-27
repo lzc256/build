@@ -1,6 +1,6 @@
-diff --git a/common/site_origin.go b/common/site_origin.go
+a/common/site_origin.go b/common/site_origin.go
 new file mode 100644
-index 000000000..ea028f9b8
+index 0000000..ea028f9
 --- /dev/null
 +++ b/common/site_origin.go
 @@ -0,0 +1,37 @@
@@ -43,7 +43,7 @@ index 000000000..ea028f9b8
 +}
 diff --git a/common/site_origin_test.go b/common/site_origin_test.go
 new file mode 100644
-index 000000000..2b3aff803
+index 0000000..2b3aff8
 --- /dev/null
 +++ b/common/site_origin_test.go
 @@ -0,0 +1,96 @@
@@ -144,7 +144,7 @@ index 000000000..2b3aff803
 +	assert.False(t, ok)
 +}
 diff --git a/controller/login_verification.go b/controller/login_verification.go
-index 8f08d82f9..e0b2e7f21 100644
+index 8f08d82..e0b2e7f 100644
 --- a/controller/login_verification.go
 +++ b/controller/login_verification.go
 @@ -40,6 +40,11 @@ func VerifyLogin(c *gin.Context) {
@@ -172,7 +172,7 @@ index 8f08d82f9..e0b2e7f21 100644
  		FlowToken        string          `json:"flow_token"`
  		PasskeyFlowToken string          `json:"passkey_flow_token"`
 diff --git a/controller/midjourney.go b/controller/midjourney.go
-index aade21ab3..9af757257 100644
+index aade21a..9af7572 100644
 --- a/controller/midjourney.go
 +++ b/controller/midjourney.go
 @@ -14,7 +14,6 @@ import (
@@ -202,7 +202,7 @@ index aade21ab3..9af757257 100644
  	}
  	pageInfo.SetTotal(int(total))
 diff --git a/controller/misc.go b/controller/misc.go
-index ad7916ae0..9d8e3f60e 100644
+index ad7916a..9d8e3f6 100644
 --- a/controller/misc.go
 +++ b/controller/misc.go
 @@ -170,6 +170,11 @@ func GetStatus(c *gin.Context) {
@@ -255,7 +255,7 @@ index ad7916ae0..9d8e3f60e 100644
  	subject := i18n.Translate(lang, i18n.MsgEmailPasswordResetSubject, systemName)
  	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s </p><p>%s</p>",
 diff --git a/controller/oauth.go b/controller/oauth.go
-index 595764a5d..91bb6d401 100644
+index 595764a..91bb6d4 100644
 --- a/controller/oauth.go
 +++ b/controller/oauth.go
 @@ -44,6 +44,11 @@ func providerParams(name string) map[string]any {
@@ -283,7 +283,7 @@ index 595764a5d..91bb6d401 100644
  	if provider == nil {
  		writeAccountStatusError(c, http.StatusBadRequest, "Unknown OAuth provider")
 diff --git a/controller/passkey.go b/controller/passkey.go
-index aed8ded0c..e81566a31 100644
+index aed8ded..e81566a 100644
 --- a/controller/passkey.go
 +++ b/controller/passkey.go
 @@ -269,7 +269,7 @@ func PasskeyStatus(c *gin.Context) {
@@ -305,7 +305,7 @@ index aed8ded0c..e81566a31 100644
  		return
  	}
 diff --git a/controller/passkey_test.go b/controller/passkey_test.go
-index 8fc445680..7050e9a73 100644
+index 8fc4456..7050e9a 100644
 --- a/controller/passkey_test.go
 +++ b/controller/passkey_test.go
 @@ -67,7 +67,7 @@ func TestGetStatusDoesNotExposePasskeyOrigins(t *testing.T) {
@@ -318,10 +318,10 @@ index 8fc445680..7050e9a73 100644
  			GetStatus(context)
  
 diff --git a/controller/payment_webhook_availability_test.go b/controller/payment_webhook_availability_test.go
-index 3e6aed964..e388224e6 100644
+index 778274f..df4557e 100644
 --- a/controller/payment_webhook_availability_test.go
 +++ b/controller/payment_webhook_availability_test.go
-@@ -268,9 +268,10 @@ func assertEpayCallbacksVerifyBeforeSettlement(t *testing.T, cases []epayCallbac
+@@ -270,9 +270,10 @@ func assertEpayCallbacksVerifyBeforeSettlement(t *testing.T, cases []epayCallbac
  		},
  		{
  			name: "subscription return", path: "/api/subscription/epay/return", handler: SubscriptionEpayReturn,
@@ -336,7 +336,7 @@ index 3e6aed964..e388224e6 100644
  	}
  	router := gin.New()
 diff --git a/controller/return_path.go b/controller/return_path.go
-index 55c348e26..cce006b28 100644
+index 55c348e..cce006b 100644
 --- a/controller/return_path.go
 +++ b/controller/return_path.go
 @@ -3,10 +3,44 @@ package controller
@@ -385,7 +385,7 @@ index 55c348e26..cce006b28 100644
 +	return origin
 +}
 diff --git a/controller/return_path_test.go b/controller/return_path_test.go
-index f4f499b32..b6d9d18b6 100644
+index f4f499b..b6d9d18 100644
 --- a/controller/return_path_test.go
 +++ b/controller/return_path_test.go
 @@ -1,25 +1,88 @@
@@ -489,7 +489,7 @@ index f4f499b32..b6d9d18b6 100644
 +	assert.Equal(t, "https://shop.example.net", paymentCallbackBaseURL(secondary))
  }
 diff --git a/controller/secure_verification.go b/controller/secure_verification.go
-index 0626f9570..1a5176e7e 100644
+index 0626f95..1a5176e 100644
 --- a/controller/secure_verification.go
 +++ b/controller/secure_verification.go
 @@ -29,6 +29,12 @@ func GetVerificationMethods(c *gin.Context) {
@@ -506,7 +506,7 @@ index 0626f9570..1a5176e7e 100644
  }
  
 diff --git a/controller/security_enrollment_test.go b/controller/security_enrollment_test.go
-index bb5a8e064..58fd93b20 100644
+index bb5a8e0..58fd93b 100644
 --- a/controller/security_enrollment_test.go
 +++ b/controller/security_enrollment_test.go
 @@ -118,7 +118,8 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
@@ -521,7 +521,7 @@ index bb5a8e064..58fd93b20 100644
  	c.Set("id", identity.UserID)
 diff --git a/controller/site_scope.go b/controller/site_scope.go
 new file mode 100644
-index 000000000..ac3aa03e3
+index 0000000..ac3aa03
 --- /dev/null
 +++ b/controller/site_scope.go
 @@ -0,0 +1,68 @@
@@ -595,7 +595,7 @@ index 000000000..ac3aa03e3
 +}
 diff --git a/controller/site_scope_masking_test.go b/controller/site_scope_masking_test.go
 new file mode 100644
-index 000000000..a10dbaa95
+index 0000000..a10dbaa
 --- /dev/null
 +++ b/controller/site_scope_masking_test.go
 @@ -0,0 +1,84 @@
@@ -685,7 +685,7 @@ index 000000000..a10dbaa95
 +}
 diff --git a/controller/site_scope_test.go b/controller/site_scope_test.go
 new file mode 100644
-index 000000000..3d29b018d
+index 0000000..3d29b01
 --- /dev/null
 +++ b/controller/site_scope_test.go
 @@ -0,0 +1,214 @@
@@ -904,7 +904,7 @@ index 000000000..3d29b018d
 +	}
 +}
 diff --git a/controller/subscription_payment_epay.go b/controller/subscription_payment_epay.go
-index 6a91e0422..2492d3f00 100644
+index 6a91e04..2492d3f 100644
 --- a/controller/subscription_payment_epay.go
 +++ b/controller/subscription_payment_epay.go
 @@ -11,7 +11,6 @@ import (
@@ -971,7 +971,7 @@ index 6a91e0422..2492d3f00 100644
 +	c.Redirect(http.StatusFound, requestBaseURL(c)+"/wallet?pay=pending")
  }
 diff --git a/controller/subscription_payment_stripe.go b/controller/subscription_payment_stripe.go
-index ff68728bd..d2d0711ce 100644
+index ff68728..d2d0711 100644
 --- a/controller/subscription_payment_stripe.go
 +++ b/controller/subscription_payment_stripe.go
 @@ -73,9 +73,10 @@ func SubscriptionRequestStripePay(c *gin.Context) {
@@ -988,10 +988,10 @@ index ff68728bd..d2d0711ce 100644
  			{
  				Price:    stripe.String(plan.StripePriceId),
 diff --git a/controller/topup.go b/controller/topup.go
-index 232e41d08..51d25e97d 100644
+index ebc9226..91228bf 100644
 --- a/controller/topup.go
 +++ b/controller/topup.go
-@@ -14,7 +14,6 @@ import (
+@@ -16,7 +16,6 @@ import (
  	"github.com/QuantumNous/new-api/common"
  	"github.com/QuantumNous/new-api/logger"
  	"github.com/QuantumNous/new-api/model"
@@ -999,7 +999,7 @@ index 232e41d08..51d25e97d 100644
  	"github.com/QuantumNous/new-api/setting"
  	"github.com/QuantumNous/new-api/setting/operation_setting"
  
-@@ -336,8 +335,8 @@ func RequestEpay(c *gin.Context) {
+@@ -380,8 +379,8 @@ func RequestEpay(c *gin.Context) {
  		return
  	}
  
@@ -1011,27 +1011,28 @@ index 232e41d08..51d25e97d 100644
  	tradeNo := fmt.Sprintf("%s%d", common.GetRandomString(6), time.Now().Unix())
  	tradeNo = fmt.Sprintf("USR%dNO%s", id, tradeNo)
 diff --git a/controller/topup_stripe.go b/controller/topup_stripe.go
-index a7567f613..40d197375 100644
+index c54384e..c642c59 100644
 --- a/controller/topup_stripe.go
 +++ b/controller/topup_stripe.go
-@@ -105,7 +105,7 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
+@@ -191,7 +191,7 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
  		return
  	}
  
--	checkout, err := createStripeTopUpSession(user.StripeCustomer, user.Email, req.Amount, req.SuccessURL, req.CancelURL)
-+	checkout, err := createStripeTopUpSession(user.StripeCustomer, user.Email, req.Amount, req.SuccessURL, req.CancelURL, requestBaseURL(c))
+-	checkout, err := createStripeTopUpSession(c.Request.Context(), user.StripeCustomer, user.Email, quote, req.SuccessURL, req.CancelURL)
++	checkout, err := createStripeTopUpSession(c.Request.Context(), user.StripeCustomer, user.Email, quote, req.SuccessURL, req.CancelURL, requestBaseURL(c))
  	if err != nil {
  		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create Checkout Session user_id=%d amount=%d error=%q", id, req.Amount, err.Error()))
  		paymentError(c, common.NewMessage("Failed to start payment"))
-@@ -352,17 +352,17 @@ func stripeTradeNo(sessionID string) string {
- 	return fmt.Sprintf("stripe_%x", common.Sha256Raw([]byte(sessionID))[:16])
+@@ -532,7 +532,7 @@ func (q stripeTopUpQuote) lineItem(ctx context.Context) (*stripe.CheckoutSession
+ 	return &stripe.CheckoutSessionLineItemParams{PriceData: data, Quantity: stripe.Int64(1)}, nil
  }
  
--func createStripeTopUpSession(customerId, email string, amount int64, successURL, cancelURL string) (*stripe.CheckoutSession, error) {
-+func createStripeTopUpSession(customerId, email string, amount int64, successURL, cancelURL, siteBase string) (*stripe.CheckoutSession, error) {
+-func createStripeTopUpSession(ctx context.Context, customerId, email string, quote stripeTopUpQuote, successURL, cancelURL string) (*stripe.CheckoutSession, error) {
++func createStripeTopUpSession(ctx context.Context, customerId, email string, quote stripeTopUpQuote, successURL, cancelURL, siteBase string) (*stripe.CheckoutSession, error) {
  	if !strings.HasPrefix(setting.StripeApiSecret, "sk_") && !strings.HasPrefix(setting.StripeApiSecret, "rk_") {
  		return nil, errors.New("invalid Stripe API key")
  	}
+@@ -543,10 +543,10 @@ func createStripeTopUpSession(ctx context.Context, customerId, email string, quo
  
  	// Use custom URLs if provided, otherwise use defaults
  	if successURL == "" {
@@ -1045,7 +1046,7 @@ index a7567f613..40d197375 100644
  
  	params := &stripe.CheckoutSessionParams{
 diff --git a/controller/topup_waffo.go b/controller/topup_waffo.go
-index a28eb29ea..f3b8b1eeb 100644
+index c572db7..064c5fa 100644
 --- a/controller/topup_waffo.go
 +++ b/controller/topup_waffo.go
 @@ -12,7 +12,6 @@ import (
@@ -1054,9 +1055,9 @@ index a28eb29ea..f3b8b1eeb 100644
  	"github.com/QuantumNous/new-api/model"
 -	"github.com/QuantumNous/new-api/service"
  	"github.com/QuantumNous/new-api/setting"
- 	"github.com/QuantumNous/new-api/setting/operation_setting"
  	"github.com/gin-gonic/gin"
-@@ -246,13 +245,14 @@ func RequestWaffoPay(c *gin.Context) {
+ 	"github.com/thanhpk/randstr"
+@@ -212,13 +211,14 @@ func RequestWaffoPay(c *gin.Context) {
  		return
  	}
  
@@ -1076,7 +1077,7 @@ index a28eb29ea..f3b8b1eeb 100644
  	}
  
 diff --git a/controller/wechat.go b/controller/wechat.go
-index d3e46a0c3..c5126dee6 100644
+index d3e46a0..c5126de 100644
 --- a/controller/wechat.go
 +++ b/controller/wechat.go
 @@ -57,7 +57,7 @@ func getWeChatIdByCode(code string) (string, error) {
@@ -1098,7 +1099,7 @@ index d3e46a0c3..c5126dee6 100644
  		return
  	}
 diff --git a/oauth/discord.go b/oauth/discord.go
-index 805068c76..248abde87 100644
+index 805068c..248abde 100644
 --- a/oauth/discord.go
 +++ b/oauth/discord.go
 @@ -3,7 +3,6 @@ package oauth
@@ -1119,7 +1120,7 @@ index 805068c76..248abde87 100644
  	values.Set("client_id", settings.ClientId)
  	values.Set("client_secret", settings.ClientSecret)
 diff --git a/oauth/generic.go b/oauth/generic.go
-index b47861552..28db48f6d 100644
+index b478615..28db48f 100644
 --- a/oauth/generic.go
 +++ b/oauth/generic.go
 @@ -17,7 +17,6 @@ import (
@@ -1140,7 +1141,7 @@ index b47861552..28db48f6d 100644
  	values.Set("grant_type", "authorization_code")
  	values.Set("code", code)
 diff --git a/oauth/oidc.go b/oauth/oidc.go
-index 0ecc92cf2..735eb27cf 100644
+index 0ecc92c..735eb27 100644
 --- a/oauth/oidc.go
 +++ b/oauth/oidc.go
 @@ -3,7 +3,6 @@ package oauth
@@ -1162,7 +1163,7 @@ index 0ecc92cf2..735eb27cf 100644
  	values.Set("client_secret", settings.ClientSecret)
 diff --git a/oauth/redirect_base.go b/oauth/redirect_base.go
 new file mode 100644
-index 000000000..aa7c38239
+index 0000000..aa7c382
 --- /dev/null
 +++ b/oauth/redirect_base.go
 @@ -0,0 +1,20 @@
@@ -1188,7 +1189,7 @@ index 000000000..aa7c38239
 +}
 diff --git a/oauth/redirect_base_test.go b/oauth/redirect_base_test.go
 new file mode 100644
-index 000000000..b503501e3
+index 0000000..b503501
 --- /dev/null
 +++ b/oauth/redirect_base_test.go
 @@ -0,0 +1,28 @@
@@ -1221,7 +1222,7 @@ index 000000000..b503501e3
 +	assert.Equal(t, "", redirectBase())
 +}
 diff --git a/oauth/telegram.go b/oauth/telegram.go
-index a84cccdec..4f6e0aa11 100644
+index a84cccd..4f6e0aa 100644
 --- a/oauth/telegram.go
 +++ b/oauth/telegram.go
 @@ -54,7 +54,7 @@ func NewTelegramOAuthFlow() (*TelegramOAuthFlow, error) {
@@ -1244,7 +1245,7 @@ index a84cccdec..4f6e0aa11 100644
  	values := url.Values{
 diff --git a/setting/system_setting/primary_origin.go b/setting/system_setting/primary_origin.go
 new file mode 100644
-index 000000000..f3393cd7c
+index 0000000..f3393cd
 --- /dev/null
 +++ b/setting/system_setting/primary_origin.go
 @@ -0,0 +1,42 @@
@@ -1292,7 +1293,7 @@ index 000000000..f3393cd7c
 +}
 diff --git a/setting/system_setting/primary_origin_test.go b/setting/system_setting/primary_origin_test.go
 new file mode 100644
-index 000000000..21c0a8584
+index 0000000..21c0a85
 --- /dev/null
 +++ b/setting/system_setting/primary_origin_test.go
 @@ -0,0 +1,64 @@
@@ -1361,7 +1362,7 @@ index 000000000..21c0a8584
 +	assert.True(t, IsPrimaryRequest(request))
 +}
 diff --git a/setting/system_setting/system_setting_old.go b/setting/system_setting/system_setting_old.go
-index 737bd3820..4999a5584 100644
+index 737bd38..4999a55 100644
 --- a/setting/system_setting/system_setting_old.go
 +++ b/setting/system_setting/system_setting_old.go
 @@ -1,6 +1,9 @@

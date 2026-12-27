@@ -153,7 +153,7 @@ jobs:
           fi
           grep -q 'func TestGetInventoryAlertItemsSkipsLoopSecretSKUs(' dujiao-next-src/internal/modules/dashboard/infrastructure/gormstore/inventory_test.go
           grep -q 'func TestGetStockStatsSkipsLoopSecretSKUs(' dujiao-next-src/internal/modules/dashboard/infrastructure/gormstore/inventory_test.go
-          grep -q 'if (autoStock < 0) return null' dujiao-next-src/frontend/user/src/composables/useCart.ts
+          grep -qE 'if \(autoStock < 0\) return null|resolveAutoStockLimit\(item\.skuAutoStockAvailable\)' dujiao-next-src/frontend/user/src/composables/useCart.ts
           echo "loop-card-secret: clean"
           echo "=== diff stat ==="
           git -C dujiao-next-src diff --stat | tail -5

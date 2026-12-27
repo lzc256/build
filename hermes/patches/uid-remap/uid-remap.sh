@@ -15,6 +15,6 @@ if [ ! -f "$DOCKERFILE" ]; then
     exit 1
 fi
 
-sed -i 's/useradd -u 10000/useradd -u 1000/' "$DOCKERFILE"
+perl -pi -e 's/useradd -u 10000/useradd -u 1000/' "$DOCKERFILE"
 
 echo "Dockerfile uid-remap patched: hermes user 10000 -> 1000"

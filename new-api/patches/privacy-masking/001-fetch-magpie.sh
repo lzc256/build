@@ -51,8 +51,10 @@ echo "Magpie commit: $MAGPIE_COMMIT"
 REDACT_DST="$TARGET/internal/privacy/redact"
 LAZYRE_DST="$TARGET/internal/privacy/lazyre"
 GUARD_DST="$TARGET/internal/privacy/guard"
+FILEID_DST="$TARGET/internal/privacy/fileid"
+SHELF_DST="$TARGET/internal/privacy/shelf"
 STUB_SUBDIRS="steady guard/levelzero"
-mkdir -p "$REDACT_DST" "$LAZYRE_DST" "$GUARD_DST/coreml"
+mkdir -p "$REDACT_DST" "$LAZYRE_DST" "$GUARD_DST/coreml" "$FILEID_DST" "$SHELF_DST"
 for sub in $STUB_SUBDIRS; do
     mkdir -p "$TARGET/internal/privacy/$sub"
 done
@@ -68,7 +70,19 @@ done
 cp "$MAGPIE_DIR/internal/redact/bip39english.txt" "$REDACT_DST/"
 cp "$MAGPIE_DIR/internal/redact/zhdict.txt" "$REDACT_DST/"
 cp "$MAGPIE_DIR/LICENSE" "$REDACT_DST/LICENSE"
-cp "$MAGPIE_DIR/internal/lazyre/lazyre.go" "$LAZYRE_DST/"
+for d in lazyre fileid shelf; do
+    case "$d" in
+        lazyre) dst="$LAZYRE_DST" ;;
+        fileid) dst="$FILEID_DST" ;;
+        shelf) dst="$SHELF_DST" ;;
+    esac
+    for f in "$MAGPIE_DIR"/internal/$d/*.go; do
+        case "$(basename "$f")" in
+            *_test.go) continue ;;
+        esac
+        cp "$f" "$dst/"
+    done
+done
 
 # AstrLink Guard is a pure-Go int8 ONNX classifier. Copy only its inference
 # package and embedded CoreML layout; the model files themselves are marked
@@ -106,22 +120,28 @@ done
 # Rewrite magpie's internal import to its new location under new-api.
 find "$TARGET/internal/privacy" -type f -name '*.go' -print0 | \
     xargs -0 perl -pi -e \
-    's{github\.com/yetone/magpie/internal/lazyre}{github.com/QuantumNous/new-api/internal/privacy/lazyre}g; s{github\.com/yetone/magpie/internal/steady}{github.com/QuantumNous/new-api/internal/privacy/steady}g'
+    's{github\.com/yetone/magpie/internal/lazyre}{github.com/QuantumNous/new-api/internal/privacy/lazyre}g; s{github\.com/yetone/magpie/internal/steady}{github.com/QuantumNous/new-api/internal/privacy/steady}g; s{github\.com/yetone/magpie/internal/fileid}{github.com/QuantumNous/new-api/internal/privacy/fileid}g; s{github\.com/yetone/magpie/internal/shelf}{github.com/QuantumNous/new-api/internal/privacy/shelf}g'
 perl -pi -e \
     's{github\.com/yetone/magpie/internal/pii/guard/coreml}{github.com/QuantumNous/new-api/internal/privacy/guard/coreml}g; s{github\.com/yetone/magpie/internal/pii/guard/levelzero}{github.com/QuantumNous/new-api/internal/privacy/guard/levelzero}g' \
     "$GUARD_DST"/*.go
 
-# Magpie only remembers what the rules found in texts of 256 bytes or more, so
-# it read a chat request's history again on every turn: a request is thousands
-# of short values (a message, a tool result, an id), and the rules' per-string
-# cost is what a weak machine feels. Remembering every text of 2 bytes or more
-# made a repeated 1.1 MB request 3x faster (120 ms -> 42 ms cold, 31 ms warm)
-# without slowing the first read of a text.
-perl -pi -e 's/ruleMemoMin(\s*)= 256/ruleMemoMin$1= 2/' "$TARGET/internal/privacy/redact/rulememo.go"
-grep -q 'ruleMemoMin[[:space:]]*= 2[[:space:]]' "$TARGET/internal/privacy/redact/rulememo.go" || {
-    echo "error: magpie's rule memo threshold moved, short texts would not be cached" >&2
-    exit 1
-}
+# Older magpie only memoized texts of 256+ bytes (ruleMemoMin); current magpie
+# caches every non-empty text natively and removed ruleMemoMin. Keep the rewrite
+# for older MAGPIE_REF pins and verify native short-text caching on newer ones.
+RULEMEMO="$TARGET/internal/privacy/redact/rulememo.go"
+if grep -q 'ruleMemoMin[[:space:]]*=' "$RULEMEMO"; then
+    perl -pi -e 's/ruleMemoMin(\s*)= \d+/ruleMemoMin$1= 2/' "$RULEMEMO"
+    grep -q 'ruleMemoMin[[:space:]]*= 2[[:space:]]' "$RULEMEMO" || {
+        echo "error: magpie's rule memo threshold moved, short texts would not be cached" >&2
+        exit 1
+    }
+else
+    grep -q 'ruleMemo\.cur\.get(k)' "$RULEMEMO" || {
+        echo "error: magpie rule memo lookup changed; check short-text caching" >&2
+        exit 1
+    }
+    echo "magpie caches short texts natively (no ruleMemoMin threshold)"
+fi
 
 # NOTICE is generated because the commit comes from MAGPIE_REF at build time.
 mkdir -p "$TARGET/privacy"
