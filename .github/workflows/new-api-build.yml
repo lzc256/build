@@ -134,11 +134,6 @@ jobs:
           source scripts/common.sh
           apply_patch oauth-step-up new-api-src
 
-      - name: Hide the primary site on secondary domains
-        run: |
-          source scripts/common.sh
-          apply_patch secondary-domain new-api-src
-
       - name: Drop the host alpha search route so plugin routes serve it
         run: |
           source scripts/common.sh
@@ -157,7 +152,6 @@ jobs:
           git -C new-api-src diff --stat
           test -f new-api-src/controller/channel_balance_script.go && echo "balance-script: channel_balance_script.go OK" || { echo "balance-script: channel_balance_script.go MISSING"; exit 1; }
           test -f new-api-src/relay/common/builtin_override.go && echo "billing-header-filter: builtin_override.go OK" || { echo "billing-header-filter: builtin_override.go MISSING"; exit 1; }
-          test -f new-api-src/common/site_origin.go && echo "secondary-domain: site_origin.go OK" || { echo "secondary-domain: site_origin.go MISSING"; exit 1; }
           test -f new-api-src/privacy/middleware.go && echo "privacy-masking: middleware.go OK" || { echo "privacy-masking: middleware.go MISSING"; exit 1; }
           test -f new-api-src/privacy/insights.go && echo "privacy-masking: insights.go OK" || { echo "privacy-masking: insights.go MISSING"; exit 1; }
           test -f new-api-src/web/src/features/dashboard/components/privacy/privacy-masking.tsx && echo "privacy-masking: dashboard OK" || { echo "privacy-masking: dashboard MISSING"; exit 1; }

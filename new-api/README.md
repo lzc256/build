@@ -28,13 +28,6 @@ The date describes the source commit, not when the image was built. A runtime
   responses (including SSE), with a metadata-only admin dashboard. Model files
   and magpie source are fetched at build/runtime, not stored in this repo; see
   `patches/privacy-masking/README.md`.
-- `secondary-domain`: treat every host other than `ServerAddress` as a restricted
-  entry point. A secondary domain answers `/api/status` as if the primary address,
-  OIDC, Passkey and third-party sign-in had never been configured, and keeps
-  payment redirects and Midjourney image URLs on the address the browser is
-  using. Its sign-in endpoints answer like a stock instance whose provider is not
-  configured, so nothing reveals that another address exists. See "Secondary
-  domain" below.
 - `channel-archive`: pure frontend channel archiving. A manually disabled channel
   whose name contains `.archived` is hidden from the list by default; a toolbar
   toggle (localStorage), row/bulk archive and unarchive actions, and an English
@@ -47,77 +40,6 @@ The date describes the source commit, not when the image was built. A runtime
 
 Protocol conversion and model configuration use the upstream implementation.
 The legacy `classic-build` script remains on disk but is not used by this workflow.
-
-# Secondary domain
-
-`ServerAddress` is the primary address: the one address that is fully featured.
-Any other host the instance answers on is a secondary entry point. Visitors of a
-secondary domain must not learn that the primary one exists, so there:
-
-- `/api/status` returns an empty `server_address`, disabled `oidc_*`/`passkey_*`
-  and no third-party provider ids. The SPA builds its links from
-  `window.location.origin` when these values are empty, so it needs no change and
-  shows only password sign-in.
-- The sign-in endpoints answer exactly like a stock instance whose provider is
-  not configured, instead of rejecting with a code of their own. A dedicated
-  response — a `403`, a bespoke error code — would itself announce that this
-  instance has another, hidden address:
-  - `POST /api/oauth/state` → the body an unknown provider gets
-    (`Invalid parameters`).
-  - `GET /api/oauth/{provider}` → the body an unknown provider gets
-    (`Unknown OAuth provider`).
-  - WeChat, Passkey login and Passkey second factor → their own "not enabled"
-    or "method unavailable" responses, produced by the same branches that run on
-    a site without them.
-  - Telegram keeps its permanent `410 TELEGRAM_LEGACY_AUTH_REMOVED`, so it needs
-    no guard at all.
-- `GET /api/verify/methods` drops linked-provider step-up verification, so
-  sensitive actions fall back to the password.
-- Payment return URLs, Stripe success/cancel URLs and Midjourney image URLs use
-  the address of the request, so a buyer on the secondary domain stays there.
-
-Deployment notes:
-
-- `SERVER_ADDRESS` must name the primary domain (e.g. `https://panel.example.com`).
-  Leave it empty only for a single-address deployment; an empty value keeps every
-  request primary. The patch drops the upstream `http://localhost:3000`
-  compile-time default so a fresh install cannot be mistaken for a secondary one.
-- The primary/secondary decision reads `X-Forwarded-Proto` and `X-Forwarded-Host`,
-  so the reverse proxy must **overwrite** them rather than pass client values
-  through:
-
-  ```nginx
-  proxy_set_header Host              $host;
-  proxy_set_header X-Forwarded-Host  $host;    # not $http_x_forwarded_host
-  proxy_set_header X-Forwarded-Proto $scheme;
-  ```
-
-  With `$host`, a client-supplied header is discarded and the split cannot be
-  spoofed; if the client can choose the value, it can pose as the primary site.
-- Both origins must be listed for session cookies:
-  `SESSION_COOKIE_SECURE=true` and
-  `SESSION_COOKIE_TRUSTED_URL=https://panel.example.com,https://shop.example.net`.
-  Cookies carry no `Domain` attribute, so each domain keeps its own session.
-- Epay (易支付) needs no fixed callback in its dashboard: `notify_url` and
-  `return_url` are sent per order. Both follow the buyer's address, because these
-  parameters are handed to the browser and posted to the cashier page — letting
-  `notify_url` name the primary address published it on every checkout. The
-  webhook then arrives on whichever domain the buyer used, so every domain the
-  instance answers on must be publicly reachable.
-- `CustomCallbackAddress` is honoured on the primary address only, and the Waffo
-  `notify`/`return` overrides likewise: on a secondary domain they are ignored in
-  favour of the request address, since a configured value names the primary
-  domain and would resurface in the checkout payload. The password-reset link
-  follows the request address for the same reason.
-- The identity provider still needs `https://panel.example.com/oauth/oidc`
-  registered. The secondary domain never starts an OIDC flow, so it needs none.
-- Remaining, intentional leaks to review by content: `TaskPublicAddress`
-  (pin it, or task artifact URLs fall back to `ServerAddress`), the
-  administrator-authored `Notice`, `About`, `HomePageContent`, `DocsLink` and the
-  console `ApiInfo` list. Do not put primary-domain links there.
-- Administrators signed in on the secondary domain still see the full settings
-  page, including `ServerAddress` and the OIDC configuration, because
-  `/api/option/` is an authenticated admin endpoint.
 
 # Balance Script Documentation
 
@@ -250,6 +172,36 @@ State size limit: 65536 bytes. State is only written when the script saves it.
 
 Multiple calls produce multiple lines in the channel's result message. Total
 message text is capped at 72 KiB; further lines are dropped.
+
+### `newapi.message` — Custom Balance Cell Message
+
+| Method | Description |
+|--------|-------------|
+| `message.set(value)` | Replace the stored custom message (string verbatim; other values `JSON.stringify`-ed). `""` or `null` clears it |
+
+Unlike `debug.log()` (which is only returned for the click toast), `message.set()`
+persists into `channel.other_info.balance_script_message` via
+`model.UpdateChannelOtherInfo` after a successful run (cap: 16 KiB) and is
+returned to the admin channel list through `other_info`. Not calling it keeps
+the previous value; a failed run never overwrites it.
+
+In the channel balance cell:
+- **Plain (non-JSON) string**: shown only inside the hover tooltip of the
+  remaining balance badge (no inline layout change).
+- **JSON**: only when it parses to a component array `[...]`, an object with
+  `components: [...]`, or a single component object. Invalid JSON or JSON with
+  no valid components falls back to plain hover text.
+
+Components (up to 20 items, custom labels of any name):
+- `{ type: "text", text: "...", color? }` (a bare string item also works)
+- `{ type: "progress", label?: "...", value: number, limit?: number = 100, unit?: string, color?, rightText?: string, subtext?: string, resetAt?: number }`
+  - `color`: defaults to `"auto"` when omitted or `"auto"`; auto picks new-api's
+    semantic `success` (<70% used), `warning` (70–89%) or `danger` (≥90%).
+  - Named colors come from new-api's built-in theme tokens (no custom CSS):
+    `primary` (progress default), `info`, `success`, `warning`, `danger` and `neutral`.
+  - `rightText` overrides the right-hand value label (default `value / limit` or
+    percent when `limit === 100`); `subtext` is free footer text, falling back to
+    `resetAt` (Unix seconds) formatted as `Reset at: ...` when `subtext` is empty.
 
 ## JavaScript Environment
 
