@@ -429,7 +429,7 @@ WHERE substr(secret, 1, 9) = '__loop__:'
 | `002-import-validation.sh` | 两条新错误、`CreateCardSecretBatch` 里的局部闭包校验、handler 400 映射、三语种文案 |
 | `003-order-and-fulfillment.sh` | 下单跳过占用、发货重复内容且不 `MarkUsed` |
 | `004-stock-and-dashboard.sh` | 库存置 `-1`、商品级汇总、后台预警跳过（两条 SQL 不动） |
-| `005-frontend-user.sh` | 用户端保留并消费 `-1` |
+（原 `005-frontend-user.sh` 已删除：上游 `f17afdd2f` 起在 `publicStock.ts` 原生提供 `normalizeAutoStock` / `resolveAutoStockLimit`，用户端 `auto` 库存 `-1` 已由上游原生处理，workflow 会直接断言这两个锚点。）
 | `006-tests.sh` | 领域单测 + 导入不变量集成测试 |
 | `007-stock-tests.sh` | 库存聚合单测（含候选集断言）+ 后台预警跳过循环规格 |
 | `008-admin-and-export-guard.sh` | 后台列表 `-1` → 「库存不限」+ 绿徽章；导出排除循环卡密；导出守卫测试 |
