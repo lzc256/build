@@ -188,23 +188,30 @@ the previous value; a failed run never overwrites it.
 In the channel balance cell:
 - **Plain (non-JSON) string**: shown only inside the hover tooltip of the
   remaining balance badge (no inline layout change).
-- **JSON**: only when it parses to a component array `[...]`, an object with
-  `components: [...]`, or a single component object. Invalid JSON or JSON with
-  no valid components falls back to plain hover text.
+- **JSON array of component objects** (`[ {...}, ... ]`): rendered inline.
+  Any other valid JSON (single object, `{"components":[...]}`, bare strings in
+  arrays, etc.) or an array with zero valid items falls back to plain hover text.
+  There are no legacy shorthands or field aliases.
 
-Components (up to 20 items, custom labels of any name):
-- `{ type: "text", text: "...", color? }` (a bare string item also works)
-- `{ type: "progress", label?: "...", value: number, limit?: number = 100, mode?: "remaining" | "used", unit?: string, color?, rightText?: string, subtext?: string, resetAt?: number }`
+Component items (up to 20 valid items; invalid items are skipped):
+- `{ "type": "tag", "text": "...", "color"?: Color }` — grey pill badge
+  (`neutral` by default); consecutive `tag` items share a horizontal wrapping row.
+- `{ "type": "text", "text": "...", "color"?: Color }` — a plain text line.
+- `{ "type": "progress", "label": "...", "value": number, "limit"?: number = 100, "mode"?: "remaining" | "used", "color"?: Color, "rightText"?: string, "subtext"?: string, "resetAt"?: number }`
+  - Rendered as one row: `label` on the left, a short bar (`w-16`), the percentage
+    (`55%` when `.00`, otherwise `55.5%` etc., up to 2 decimals) in the bar's
+    resolved color, and `subtext` right after it.
   - `mode`: defaults to `"remaining"` (`value` is the remaining amount/share);
-    set `"used"` when `value` is the used amount/share. The bar fills `value / limit`.
-  - `color`: defaults to `"auto"` when omitted or `"auto"`. Auto thresholds mirror:
-    - `remaining` mode: `danger` (≤10% left), `warning` (≤30% left), else `success`.
-    - `used` mode: `success` (<70% used), `warning` (70–<90%), `danger` (≥90%).
-  - Named colors come from new-api's built-in theme tokens (no custom CSS):
-    `primary` (progress default), `info`, `success`, `warning`, `danger` and `neutral`.
-  - `rightText` overrides the right-hand value label (default `value / limit` or
-    percent when `limit === 100`); `subtext` is free footer text, falling back to
-    `resetAt` (Unix seconds) formatted as `Reset at: ...` when `subtext` is empty.
+    set `"used"` when `value` is the used amount/share. Bar fills `value / limit`.
+  - `rightText` overrides the percentage text; `subtext` falls back to
+    `resetAt` (Unix seconds, formatted date) when empty.
+- `Color` for `progress` defaults to `"auto"` (`"auto"` also accepted):
+  - `remaining` mode: `danger` (≤10% left), `warning` (≤30% left), else `success`.
+  - `used` mode: `success` (<70% used), `warning` (70–<90%), `danger` (≥90%).
+- Named `Color` values for all types come from new-api's theme tokens:
+  `primary`, `info`, `success`, `warning`, `danger`, `neutral`. For `tag` and
+  `text`, missing or unknown colors default to `neutral` (`"auto"` on tag/text
+  also falls back to `neutral`).
 
 ## JavaScript Environment
 

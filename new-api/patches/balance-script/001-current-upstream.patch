@@ -729,21 +729,22 @@ index 2214781..e9d7cfe 100644
  	VertexKeyType                         VertexKeyType         `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
  	VertexProjectID                       string                `json:"vertex_project_id,omitempty"`  // 仅当 vertex_key_type=api_key 时使用；JSON 模式下从 service account 解析
 diff --git a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
-index 2d0f5ad..427340e 100644
+index 2d0f5ad..87d6f07 100644
 --- a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
 +++ b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
-@@ -27,6 +27,10 @@ import { ROLE } from '@/lib/roles'
+@@ -27,6 +27,11 @@ import { ROLE } from '@/lib/roles'
  import { useAuthStore } from '@/stores/auth-store'
  
  import type { TaskPluginOption } from '../../api'
 +import {
++  formatProgressPercent,
 +  parseBalanceCustomMessage,
 +  resolveBalanceColor,
 +} from '../../lib/balance-custom-message'
  import { channelSchema, type ChannelBalanceDetail } from '../../types'
  import { BalanceCell } from '../channels-columns'
  import { ChannelsProvider } from '../channels-provider'
-@@ -186,3 +190,93 @@ test('a plugin channel whose plugin cannot query a balance shows none and offers
+@@ -186,3 +191,116 @@ test('a plugin channel whose plugin cannot query a balance shows none and offers
    await user.click(badge)
    expect(api.get).not.toHaveBeenCalledWith('/api/channel/update_balance/5')
  })
@@ -773,47 +774,67 @@ index 2d0f5ad..427340e 100644
 +  ).toBeNull()
 +})
 +
-+test('a JSON script message renders custom inline text and progress bars with theme colors', () => {
++test('tags group into grey pills and progress rows show short bar, percent and subtext inline', () => {
 +  const channel = {
 +    ...pluginChannel('with-balance'),
 +    other_info: JSON.stringify({
-+      balance_script_message: JSON.stringify({
-+        components: [
-+          { type: 'text', text: '套餐充足', color: 'success' },
-+          { type: 'progress', label: '5h 主窗口', value: 40, color: 'primary' },
-+          { type: 'progress', label: '周额度', value: 92, mode: 'used' },
-+          { type: 'progress', label: '剩余窗口', value: 20 },
-+        ],
-+      }),
++      balance_script_message: JSON.stringify([
++        { type: 'tag', text: '7.9K req' },
++        { type: 'tag', text: '600.0M' },
++        { type: 'text', text: '订阅正常', color: 'success' },
++        { type: 'progress', label: 'Vibe', value: 55, subtext: '4d 9h' },
++        { type: 'progress', label: 'API', value: 100, mode: 'used' },
++      ]),
 +    }),
 +  }
 +  const { container } = renderCell(channel)
 +
-+  expect(screen.getByText('套餐充足')).toBeVisible()
-+  expect(screen.getByText('5h 主窗口')).toBeVisible()
-+  expect(screen.getByText('周额度')).toBeVisible()
++  const tagBadges = [
++    screen.getByText('7.9K req').closest('[data-slot="status-badge"]'),
++    screen.getByText('600.0M').closest('[data-slot="status-badge"]'),
++  ]
++  expect(tagBadges[0]).not.toBeNull()
++  expect(tagBadges[0]).toHaveClass('bg-muted')
++  expect(tagBadges[0]?.parentElement).toBe(tagBadges[1]?.parentElement)
++  expect(screen.getByText('订阅正常')).toBeVisible()
++  expect(screen.getByText('Vibe')).toBeVisible()
++  expect(screen.getByText('55%')).toBeVisible()
++  expect(screen.getByText('4d 9h')).toBeVisible()
++
 +  const bars = container.querySelectorAll('[data-slot="progress"]')
-+  expect(bars).toHaveLength(3)
-+  expect(bars[0]).toHaveClass('[&_[data-slot=progress-indicator]]:bg-primary')
-+  expect(bars[1]).toHaveClass(
++  expect(bars).toHaveLength(2)
++  expect(bars.item(0)).toHaveClass('w-16')
++  expect(bars.item(0)).toHaveClass(
++    '[&_[data-slot=progress-indicator]]:bg-success'
++  )
++  expect(bars.item(1)).toHaveClass(
 +    '[&_[data-slot=progress-indicator]]:bg-destructive'
 +  )
-+  expect(bars[2]).toHaveClass('[&_[data-slot=progress-indicator]]:bg-warning')
 +})
 +
-+test('non-component JSON falls back to hover text and auto color follows usage thresholds', () => {
++test('only strict component arrays render inline and percentage/color rules match the contract', () => {
 +  expect(
 +    parseBalanceCustomMessage(
 +      JSON.stringify({ balance_script_message: '{"unexpected": 123}' })
 +    )
 +  ).toEqual({ kind: 'text', text: '{"unexpected": 123}' })
++  for (const legacy of [
++    { components: [{ type: 'tag', text: 'x' }] },
++    { type: 'tag', text: 'x' },
++    ['bare string'],
++    [{ type: 'text', label: 'label alias only' }],
++    [{ type: 'progress', value: 10 }],
++  ]) {
++    const raw = JSON.stringify(legacy)
++    expect(
++      parseBalanceCustomMessage(JSON.stringify({ balance_script_message: raw }))
++    ).toEqual({ kind: 'text', text: raw })
++  }
 +  const parsed = parseBalanceCustomMessage(
 +    JSON.stringify({
-+      balance_script_message: JSON.stringify({
-+        type: 'progress',
-+        label: '自定义',
-+        value: 30,
-+      }),
++      balance_script_message: JSON.stringify([
++        { type: 'progress', label: '自定义', value: 30 },
++      ]),
 +    })
 +  )
 +  expect(parsed).toMatchObject({ kind: 'components' })
@@ -828,6 +849,9 @@ index 2d0f5ad..427340e 100644
 +      color: 'auto',
 +    })
 +  }
++  expect(formatProgressPercent(55)).toBe('55%')
++  expect(formatProgressPercent(55.5)).toBe('55.5%')
++  expect(formatProgressPercent(12.345)).toBe('12.35%')
 +  expect(resolveBalanceColor('auto', 69, 'used')).toBe('success')
 +  expect(resolveBalanceColor('auto', 70, 'used')).toBe('warning')
 +  expect(resolveBalanceColor('auto', 90, 'used')).toBe('danger')
@@ -922,10 +946,10 @@ index 2ad50e2..b898a96 100644
      render(
 diff --git a/web/src/features/channels/components/balance-custom-message.tsx b/web/src/features/channels/components/balance-custom-message.tsx
 new file mode 100644
-index 0000000..00044ca
+index 0000000..27100d7
 --- /dev/null
 +++ b/web/src/features/channels/components/balance-custom-message.tsx
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,169 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -944,21 +968,28 @@ index 0000000..00044ca
 +
 +For commercial licensing, please contact support@quantumnous.com
 +*/
-+import { useTranslation } from 'react-i18next'
-+
++import { StatusBadge } from '@/components/status-badge'
 +import { Progress } from '@/components/ui/progress'
-+import { toIntlLocale } from '@/i18n/languages'
-+import { formatNumber, formatTimestampToDate } from '@/lib/format'
++import { formatTimestampToDate } from '@/lib/format'
 +import { cn } from '@/lib/utils'
 +
 +import {
++  formatProgressPercent,
 +  resolveBalanceColor,
 +  type BalanceCustomComponent,
 +  type ResolvedBalanceColor,
 +} from '../lib/balance-custom-message'
 +
-+// Only theme tokens defined in src/styles/theme.css are used here. The override
-+// is applied on the Progress root, matching system-tasks-table.tsx.
++type TagItem = Extract<BalanceCustomComponent, { type: 'tag' }>
++type DisplayBlock =
++  | { key: string; kind: 'tags'; tags: TagItem[] }
++  | {
++      key: string
++      kind: 'item'
++      item: Exclude<BalanceCustomComponent, { type: 'tag' }>
++    }
++
++// Only theme tokens defined in src/styles/theme.css are used here.
 +const PROGRESS_COLOR_CLASS: Record<ResolvedBalanceColor, string> = {
 +  primary: '[&_[data-slot=progress-indicator]]:bg-primary',
 +  info: '[&_[data-slot=progress-indicator]]:bg-info',
@@ -977,18 +1008,53 @@ index 0000000..00044ca
 +  neutral: 'text-muted-foreground',
 +}
 +
++function groupBlocks(items: BalanceCustomComponent[]): DisplayBlock[] {
++  const blocks: DisplayBlock[] = []
++  for (const item of items) {
++    const last = blocks.at(-1)
++    if (item.type === 'tag' && last?.kind === 'tags') {
++      last.tags.push(item)
++    } else if (item.type === 'tag') {
++      blocks.push({ key: item.key, kind: 'tags', tags: [item] })
++    } else {
++      blocks.push({ key: item.key, kind: 'item', item })
++    }
++  }
++  return blocks
++}
++
 +export function BalanceCustomComponents(props: {
 +  items: BalanceCustomComponent[]
 +}) {
-+  const { t, i18n } = useTranslation()
-+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
++  const blocks = groupBlocks(props.items)
 +
 +  return (
 +    <div
 +      data-slot='balance-custom-components'
-+      className='mt-1.5 flex w-40 max-w-full flex-col gap-1.5'
++      className='mt-1.5 flex max-w-full flex-col gap-1.5'
 +    >
-+      {props.items.map((item) => {
++      {blocks.map((block) => {
++        if (block.kind === 'tags') {
++          return (
++            <div key={block.key} className='flex flex-wrap items-center gap-1'>
++              {block.tags.map((tag) => (
++                <StatusBadge
++                  key={tag.key}
++                  type='badge'
++                  variant='neutral'
++                  size='sm'
++                  copyable={false}
++                  label={tag.text}
++                  className={cn(
++                    'bg-muted h-auto max-w-full rounded-md px-2 py-1 text-xs font-normal',
++                    TEXT_COLOR_CLASS[tag.color]
++                  )}
++                />
++              ))}
++            </div>
++          )
++        }
++        const item = block.item
 +        if (item.type === 'text') {
 +          return (
 +            <p
@@ -1009,44 +1075,43 @@ index 0000000..00044ca
 +          percent,
 +          item.mode
 +        )
-+        const label = item.label || t('Limit')
-+        let rightLabel =
-+          item.rightText ??
-+          `${formatNumber(item.value, locale)} / ${formatNumber(item.limit, locale)}`
-+        if (item.rightText === undefined) {
-+          if (item.unit) {
-+            rightLabel += ` ${item.unit}`
-+          } else if (item.limit === 100) {
-+            rightLabel = `${formatNumber(percent, locale)}%`
-+          }
-+        }
++        const rightLabel = item.rightText ?? formatProgressPercent(percent)
 +        let subtext = item.subtext
 +        if (!subtext && item.resetAt && item.resetAt > 0) {
-+          subtext = `${t('Reset at:')} ${formatTimestampToDate(item.resetAt)}`
++          subtext = formatTimestampToDate(item.resetAt)
 +        }
 +        return (
-+          <div key={item.key} className='space-y-1'>
-+            <div className='flex items-baseline justify-between gap-2 text-xs leading-none'>
-+              <span className='text-foreground min-w-0 truncate' title={label}>
-+                {label}
-+              </span>
-+              <span className='text-muted-foreground shrink-0 tabular-nums'>
-+                {rightLabel}
-+              </span>
-+            </div>
++          <div
++            key={item.key}
++            className='flex max-w-full items-center gap-2 text-xs leading-none'
++          >
++            <span
++              className='text-foreground max-w-24 shrink-0 truncate'
++              title={item.label}
++            >
++              {item.label}
++            </span>
 +            <Progress
 +              value={barValue}
 +              max={item.limit}
-+              aria-label={label}
++              aria-label={item.label}
 +              className={cn(
-+                'h-1.5 w-full',
++                'h-1.5 w-16 shrink-0',
 +                PROGRESS_COLOR_CLASS[resolvedColor]
 +              )}
 +            />
++            <span
++              className={cn(
++                'shrink-0 tabular-nums',
++                TEXT_COLOR_CLASS[resolvedColor]
++              )}
++            >
++              {rightLabel}
++            </span>
 +            {subtext && (
-+              <p className='text-muted-foreground text-[11px] leading-tight break-words whitespace-pre-wrap'>
++              <span className='text-muted-foreground min-w-0 break-words whitespace-pre-wrap'>
 +                {subtext}
-+              </p>
++              </span>
 +            )}
 +          </div>
 +        )
@@ -1215,10 +1280,10 @@ index 2043154..31352af 100644
              <ChannelQuickOptions
 diff --git a/web/src/features/channels/components/drawers/sections/balance-script-section.tsx b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
 new file mode 100644
-index 0000000..f73b4b3
+index 0000000..049b36e
 --- /dev/null
 +++ b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,184 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -1326,9 +1391,11 @@ index 0000000..f73b4b3
 +newapi.debug.log("Weekly: $5.00")
 +newapi.message.set("Plain text shown on hover")
 +newapi.message.set([
-+  { type: "progress", label: "5h 剩余", value: 68 }, // mode defaults to remaining
-+  { type: "progress", label: "7d 已用", value: 18, mode: "used", color: "success" },
-+  { type: "text", text: "订阅正常", color: "success" },
++  { type: "tag", text: "7.9K req" },
++  { type: "tag", text: "600.0M" },
++  { type: "progress", label: "Vibe", value: 55, subtext: "4d 9h" },
++  { type: "progress", label: "API", value: 100, mode: "used", subtext: "4d 9h" },
++  { type: "text", text: "Notes...", color: "info" },
 +])
 +
 +const resp = newapi.fetch({ url, method, headers, body })
@@ -1347,21 +1414,22 @@ index 0000000..f73b4b3
 +                      returns a message; multiple calls are shown on separate
 +                      lines. message.set(value) replaces a stored custom message
 +                      (up to 16 KiB): plain text appears in the balance hover
-+                      tooltip; a JSON array (or an object with a components
-+                      array) of text (text, color) and progress (label, value,
-+                      limit, mode, color, rightText, subtext, resetAt)
-+                      components renders inline. Progress mode defaults to
-+                      remaining (value is remaining share; auto color danger
-+                      ≤10%, warning ≤30%, else success) or used (value is used
-+                      share; auto color success &lt;70%, warning 70–90%, danger
-+                      ≥90%). Other colors: primary, info, success, warning,
-+                      danger, neutral. Passing an empty string clears the stored
-+                      message. Scripts run on a JavaScript engine without file,
-+                      process or socket access: newapi.fetch() is the only way
-+                      out, http(s) only. A run is limited to 30 seconds, 16
-+                      fetches, a 1 MiB response body, 72 KiB of messages and 64
-+                      KiB of saved state. Leave the editor empty to use the
-+                      default balance API.
++                      tooltip. Only a JSON array of component objects renders
++                      inline: tag (text, color) grey pills, text (text, color)
++                      lines, and progress (label, value, limit, mode, color,
++                      rightText, subtext, resetAt) rows showing label, a short
++                      bar, percentage (trailing .00 omitted) and subtext.
++                      Progress mode defaults to remaining (auto color danger
++                      ≤10% left, warning ≤30%, else success) or used (auto
++                      success &lt;70%, warning 70–90%, danger ≥90%). Colors:
++                      primary, info, success, warning, danger, neutral. Passing
++                      an empty string clears the stored message. Scripts run on
++                      a JavaScript engine without file, process or socket
++                      access: newapi.fetch() is the only way out, http(s) only.
++                      A run is limited to 30 seconds, 16 fetches, a 1 MiB
++                      response body, 72 KiB of messages and 64 KiB of saved
++                      state. Leave the editor empty to use the default balance
++                      API.
 +                    </p>
 +                  </section>
 +                </div>
@@ -1455,10 +1523,10 @@ index 2ee1b69..9f13068 100644
      plugin?.balance === true
 diff --git a/web/src/features/channels/lib/balance-custom-message.ts b/web/src/features/channels/lib/balance-custom-message.ts
 new file mode 100644
-index 0000000..90ff509
+index 0000000..f47a029
 --- /dev/null
 +++ b/web/src/features/channels/lib/balance-custom-message.ts
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,211 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -1490,19 +1558,18 @@ index 0000000..90ff509
 +  | 'neutral'
 +
 +export type ResolvedBalanceColor = Exclude<BalanceColor, 'auto'>
-+
 +export type BalanceProgressMode = 'remaining' | 'used'
 +
 +export type BalanceCustomComponent =
++  | { type: 'tag'; key: string; text: string; color: ResolvedBalanceColor }
 +  | { type: 'text'; key: string; text: string; color: ResolvedBalanceColor }
 +  | {
 +      type: 'progress'
 +      key: string
-+      label?: string
++      label: string
 +      value: number
 +      limit: number
 +      mode: BalanceProgressMode
-+      unit?: string
 +      color: BalanceColor
 +      rightText?: string
 +      subtext?: string
@@ -1510,14 +1577,14 @@ index 0000000..90ff509
 +    }
 +
 +type ComponentDraft =
++  | { type: 'tag'; text: string; color: ResolvedBalanceColor }
 +  | { type: 'text'; text: string; color: ResolvedBalanceColor }
 +  | {
 +      type: 'progress'
-+      label?: string
++      label: string
 +      value: number
 +      limit: number
 +      mode: BalanceProgressMode
-+      unit?: string
 +      color: BalanceColor
 +      rightText?: string
 +      subtext?: string
@@ -1564,28 +1631,24 @@ index 0000000..90ff509
 +  return 'success'
 +}
 +
++/** Formats a percentage like 55.00% -> 55% while keeping real decimals (55.5%). */
++export function formatProgressPercent(percent: number): string {
++  return `${Number(percent.toFixed(2))}%`
++}
++
 +function parseComponent(raw: unknown): ComponentDraft | undefined {
-+  if (typeof raw === 'string') {
-+    if (!raw) return undefined
-+    return { type: 'text', text: raw, color: 'neutral' }
-+  }
-+  if (!raw || typeof raw !== 'object') return undefined
++  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
 +  const obj = raw as Record<string, unknown>
-+  if (obj.type === 'text') {
-+    let text = ''
-+    if (typeof obj.text === 'string') {
-+      text = obj.text
-+    } else if (typeof obj.label === 'string') {
-+      text = obj.label
-+    }
-+    if (!text) return undefined
++  if (obj.type === 'tag' || obj.type === 'text') {
++    if (typeof obj.text !== 'string' || !obj.text) return undefined
 +    return {
-+      type: 'text',
-+      text,
++      type: obj.type,
++      text: obj.text,
 +      color: normalizeNamedColor(obj.color) ?? 'neutral',
 +    }
 +  }
 +  if (obj.type !== 'progress') return undefined
++  if (typeof obj.label !== 'string' || !obj.label) return undefined
 +  if (typeof obj.value !== 'number' || !Number.isFinite(obj.value)) {
 +    return undefined
 +  }
@@ -1595,6 +1658,7 @@ index 0000000..90ff509
 +      : 100
 +  const item: ComponentDraft = {
 +    type: 'progress',
++    label: obj.label,
 +    value: obj.value,
 +    limit,
 +    mode: obj.mode === 'used' ? 'used' : 'remaining',
@@ -1603,8 +1667,6 @@ index 0000000..90ff509
 +        ? 'auto'
 +        : (normalizeNamedColor(obj.color) ?? 'auto'),
 +  }
-+  if (typeof obj.label === 'string' && obj.label) item.label = obj.label
-+  if (typeof obj.unit === 'string' && obj.unit) item.unit = obj.unit
 +  if (typeof obj.rightText === 'string') item.rightText = obj.rightText
 +  if (typeof obj.subtext === 'string') item.subtext = obj.subtext
 +  if (typeof obj.resetAt === 'number' && Number.isFinite(obj.resetAt)) {
@@ -1614,10 +1676,12 @@ index 0000000..90ff509
 +}
 +
 +function draftBaseKey(item: ComponentDraft): string {
-+  if (item.type === 'text') return `text:${item.text}:${item.color}`
++  if (item.type === 'tag' || item.type === 'text') {
++    return `${item.type}:${item.text}:${item.color}`
++  }
 +  return [
 +    'progress',
-+    item.label ?? '',
++    item.label,
 +    item.value,
 +    item.limit,
 +    item.mode,
@@ -1627,8 +1691,9 @@ index 0000000..90ff509
 +}
 +
 +/**
-+ * Reads `other_info.balance_script_message`. Plain strings stay hover text;
-+ * only JSON component descriptions become inline components.
++ * Reads other_info.balance_script_message. Non-JSON strings and JSON that is
++ * not a non-empty component array are shown as plain hover text; only an array
++ * of {type: 'tag'|'text'|'progress', ...} objects renders inline components.
 + */
 +export function parseBalanceCustomMessage(
 +  otherInfoRaw: string | undefined
@@ -1650,22 +1715,13 @@ index 0000000..90ff509
 +  } catch {
 +    return { kind: 'text', text: raw }
 +  }
-+  if (!parsed || typeof parsed !== 'object') {
++  if (!Array.isArray(parsed)) {
 +    return { kind: 'text', text: raw }
-+  }
-+
-+  let candidates: unknown[]
-+  if (Array.isArray(parsed)) {
-+    candidates = parsed
-+  } else if (Array.isArray((parsed as Record<string, unknown>).components)) {
-+    candidates = (parsed as Record<string, unknown>).components as unknown[]
-+  } else {
-+    candidates = [parsed]
 +  }
 +
 +  const items: BalanceCustomComponent[] = []
 +  const usedKeys = new Set<string>()
-+  for (const candidate of candidates) {
++  for (const candidate of parsed) {
 +    if (items.length >= MAX_COMPONENTS) break
 +    const draft = parseComponent(candidate)
 +    if (!draft) continue
