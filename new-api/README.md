@@ -28,6 +28,11 @@ The date describes the source commit, not when the image was built. A runtime
   responses (including SSE), with a metadata-only admin dashboard. Model files
   and magpie source are fetched at build/runtime, not stored in this repo; see
   `patches/privacy-masking/README.md`.
+- `channel-list-order`: put the `Used / Remaining` (balance) column immediately
+  before `Status` in the channel table. The channel list always opens sorted by
+  priority (highest first); the legacy `channels-id-sort` local preference is no
+  longer read or written. Users can still switch sort fields or direction from
+  the header control.
 - `channel-archive`: pure frontend channel archiving. A manually disabled channel
   whose name contains `.archived` is hidden from the list by default; a toolbar
   toggle (localStorage), row/bulk archive and unarchive actions, and an English

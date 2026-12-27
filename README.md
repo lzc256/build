@@ -56,7 +56,7 @@
 | `inventree-app` | `debug-signing` | `inventree-app-build.yml` |
 | `loki` | `android`、`stubs` | `loki-build.yml` |
 | `netbird` | `01-android-anet` | `netbird-build.yml` |
-| `new-api` | `balance-script`、`billing-header-filter`、`build-version`、`classic-build`、`oauth-step-up`、`privacy-masking`（含 `009`/`010`）、`secondary-domain`、`self-use-default-price` | `new-api-build.yml` |
+| `new-api` | `balance-script`、`billing-header-filter`、`build-version`、`channel-list-order`、`classic-build`、`oauth-step-up`、`privacy-masking`（含 `009`/`010`）、`secondary-domain`、`self-use-default-price` | `new-api-build.yml` |
 | `open-notebook` | `01-runtime-slim-copy` … `05-surrealdb-log-level` | `open-notebook-build.yml` |
 | `yarr` | `crawler_filter`、`increase_fever_limit`、`reduce_retention` | `yarr-build.yml` |
 

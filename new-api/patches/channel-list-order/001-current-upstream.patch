@@ -1,0 +1,146 @@
+diff --git a/web/src/features/channels/components/__tests__/priority-order.test.tsx b/web/src/features/channels/components/__tests__/priority-order.test.tsx
+index 6859a2c..9d659f0 100644
+--- a/web/src/features/channels/components/__tests__/priority-order.test.tsx
++++ b/web/src/features/channels/components/__tests__/priority-order.test.tsx
+@@ -696,16 +696,39 @@ test('the header places reorder before batch mode while shared display controls
+   expect(toolbar.getByRole('group', { name: 'View mode' })).toBeVisible()
+ })
+ 
+-test('the header honors the saved ID preference and changes the shared sort direction', async () => {
+-  localStorage.setItem('channels-id-sort', 'true')
++test.each(['table', 'card'] as const)(
++  '%s view always opens sorted by priority even with the legacy saved ID preference',
++  async (view) => {
++    localStorage.setItem('channels-id-sort', 'true')
++    await mount(view, false)
++    const header = within(screen.getByRole('banner'))
++    expect(
++      header.getByRole('combobox', { name: 'Sort channels by' })
++    ).toHaveTextContent('Priority')
++    await waitFor(() =>
++      expect(orderInView()).toEqual(['channel:1', 'channel:2', 'channel:3'])
++    )
++    expect(api.get).toHaveBeenCalledWith(
++      '/api/channel',
++      expect.objectContaining({
++        params: expect.objectContaining({
++          sort_by: 'priority',
++          sort_order: 'desc',
++        }),
++      })
++    )
++    expect(
++      header.getByRole('combobox', { name: 'Sort channels by' })
++    ).not.toHaveTextContent('ID')
++  }
++)
++
++test('the header keeps changing the shared sort direction starting from priority', async () => {
+   await mount('card', false)
+   const header = within(screen.getByRole('banner'))
+   expect(
+     header.getByRole('combobox', { name: 'Sort channels by' })
+-  ).toHaveTextContent('ID')
+-  await waitFor(() =>
+-    expect(orderInView()).toEqual(['channel:3', 'channel:2', 'channel:1'])
+-  )
++  ).toHaveTextContent('Priority')
+   const sort = within(header.getByRole('group', { name: 'Sort channels by' }))
+   sort.getByRole('combobox', { name: 'Sort channels by' }).focus()
+   const user = userEvent.setup()
+@@ -713,10 +736,24 @@ test('the header honors the saved ID preference and changes the shared sort dire
+   expect(sort.getByRole('button', { name: 'Descending' })).toHaveFocus()
+   await user.keyboard('{Enter}')
+   await waitFor(() =>
+-    expect(orderInView()).toEqual(['channel:1', 'channel:2', 'channel:3'])
++    expect(orderInView()).toEqual(['channel:3', 'channel:2', 'channel:1'])
+   )
+   expect(header.getByRole('button', { name: 'Ascending' })).toBeEnabled()
+-  expect(screen.getByRole('button', { name: 'Drag mode' })).toBeDisabled()
++  // Priority order stays the active sort, so drag mode remains available.
++  expect(screen.getByRole('button', { name: 'Drag mode' })).toBeEnabled()
++})
++
++test('table view shows Used / Remaining before Status', async () => {
++  await mount('table', false)
++  const headers = within(screen.getByRole('table'))
++    .getAllByRole('columnheader')
++    .map((header) => header.textContent?.trim() ?? '')
++  const balanceIndex = headers.findIndex((header) =>
++    header.includes('Used / Remaining')
++  )
++  const statusIndex = headers.findIndex((header) => header.includes('Status'))
++  expect(balanceIndex).toBeGreaterThanOrEqual(0)
++  expect(statusIndex).toBeGreaterThan(balanceIndex)
+ })
+ 
+ test('the compact more-actions button opens by keyboard and restores focus on Escape', async () => {
+diff --git a/web/src/features/channels/components/channels-columns.tsx b/web/src/features/channels/components/channels-columns.tsx
+index 3ff50fc..4774340 100644
+--- a/web/src/features/channels/components/channels-columns.tsx
++++ b/web/src/features/channels/components/channels-columns.tsx
+@@ -1032,6 +1032,14 @@ export function useChannelsColumns(
+         enableSorting: false,
+       },
+ 
++      // Balance column (Used/Remaining), shown before Status
++      {
++        accessorKey: 'balance',
++        header: t('Used / Remaining'),
++        cell: ({ row }) => <BalanceCell channel={row.original} />,
++        size: 180,
++      },
++
+       // Status column
+       {
+         accessorKey: 'status',
+@@ -1266,14 +1274,6 @@ export function useChannelsColumns(
+         enableSorting: false,
+       },
+ 
+-      // Balance column (Used/Remaining)
+-      {
+-        accessorKey: 'balance',
+-        header: t('Used / Remaining'),
+-        cell: ({ row }) => <BalanceCell channel={row.original} />,
+-        size: 180,
+-      },
+-
+       // Response Time column
+       {
+         accessorKey: 'response_time',
+diff --git a/web/src/features/channels/components/channels-provider.tsx b/web/src/features/channels/components/channels-provider.tsx
+index 751f13e..7217c73 100644
+--- a/web/src/features/channels/components/channels-provider.tsx
++++ b/web/src/features/channels/components/channels-provider.tsx
+@@ -25,7 +25,6 @@ import React, {
+   useState,
+   useCallback,
+   useMemo,
+-  useEffect,
+ } from 'react'
+ 
+ import { useChannelUpstreamUpdates } from '../hooks/use-channel-upstream-updates'
+@@ -91,18 +90,12 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
+   const [enableTagMode, setEnableTagMode] = useState(() => {
+     return localStorage.getItem('enable-tag-mode') === 'true'
+   })
++  // Channels always open sorted by priority (highest first). Earlier builds
++  // persisted an ID-sort preference under 'channels-id-sort'; it is ignored so
++  // returning users get the same default as everyone else.
+   const [sorting, setSorting] = useState<SortingState>(() => [
+-    {
+-      id:
+-        localStorage.getItem('channels-id-sort') === 'true' ? 'id' : 'priority',
+-      desc: true,
+-    },
++    { id: 'priority', desc: true },
+   ])
+-  const idSort = sorting[0]?.id === 'id'
+-  useEffect(() => {
+-    // Retain the existing ID-sort preference for returning users.
+-    localStorage.setItem('channels-id-sort', String(idSort))
+-  }, [idSort])
+   const [batchMode, setBatchMode] = useState(false)
+   const [sensitiveVisible, setSensitiveVisible] = useState(true)
+   const [priorityActionContainer, setPriorityActionContainer] =

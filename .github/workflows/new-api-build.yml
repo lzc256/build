@@ -104,6 +104,11 @@ jobs:
           source scripts/common.sh
           apply_patch balance-script new-api-src
 
+      - name: Put Used / Remaining before Status and default to priority sort
+        run: |
+          source scripts/common.sh
+          apply_patch channel-list-order new-api-src
+
       - name: Apply self-use default price patch
         run: |
           source scripts/common.sh
@@ -164,6 +169,8 @@ jobs:
           grep -q "'/dashboard/privacy'" new-api-src/web/src/hooks/use-sidebar-data.ts && echo "privacy-masking: admin sidebar entry OK" || { echo "privacy-masking: admin sidebar entry MISSING"; exit 1; }
           test -f new-api-src/web/src/features/channels/channel-archive.tsx && grep -q 'ChannelArchiveToggle' new-api-src/web/src/features/channels/components/channels-table.tsx && grep -q 'ChannelArchiveMenuItem' new-api-src/web/src/features/channels/components/data-table-row-actions.tsx && grep -q 'ChannelArchiveBulkActions' new-api-src/web/src/features/channels/components/data-table-bulk-actions.tsx && grep -q 'getArchiveTotalLabel' new-api-src/web/src/features/channels/components/channels-table.tsx && grep -q 'paginationTotalLabel' new-api-src/web/src/components/data-table/layout/data-table-page.tsx && grep -q 'DEFAULT_PAGE_SIZE = 100' new-api-src/web/src/features/channels/constants.ts && echo "channel-archive: module, hooks and total OK" || { echo "channel-archive: module, hooks or total MISSING"; exit 1; }
           ! grep -q 'POST("/alpha/search"' new-api-src/router/relay-router.go && echo "alpha-search-plugin-route: host route removed OK" || { echo "alpha-search-plugin-route: host route STILL REGISTERED"; exit 1; }
+          awk "/accessorKey: 'balance'/{b=NR} /accessorKey: 'status'/{s=NR} END{exit !(b>0 && s>0 && b<s)}" new-api-src/web/src/features/channels/components/channels-columns.tsx && echo "channel-list-order: Used / Remaining before Status OK" || { echo "channel-list-order: column order WRONG"; exit 1; }
+          ! grep -q 'channels-id-sort' new-api-src/web/src/features/channels/components/channels-provider.tsx && grep -q "useState<SortingState>(() => \[" new-api-src/web/src/features/channels/components/channels-provider.tsx && echo "channel-list-order: priority default sort OK" || { echo "channel-list-order: sort default WRONG"; exit 1; }
 
       - name: Login to GHCR
         uses: docker/login-action@v4
