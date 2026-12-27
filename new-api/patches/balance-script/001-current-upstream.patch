@@ -771,7 +771,7 @@ index 2214781..e9d7cfe 100644
  	VertexKeyType                         VertexKeyType         `json:"vertex_key_type,omitempty"`    // "json" or "api_key"
  	VertexProjectID                       string                `json:"vertex_project_id,omitempty"`  // 仅当 vertex_key_type=api_key 时使用；JSON 模式下从 service account 解析
 diff --git a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
-index 2d0f5ad..1b05b9c 100644
+index 2d0f5ad..69d2087 100644
 --- a/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
 +++ b/web/src/features/channels/components/__tests__/channel-balance-cell.test.tsx
 @@ -27,6 +27,11 @@ import { ROLE } from '@/lib/roles'
@@ -872,9 +872,9 @@ index 2d0f5ad..1b05b9c 100644
 +  const bars = container.querySelectorAll('[data-slot="progress"]')
 +  expect(bars).toHaveLength(2)
 +  expect(bars.item(0)).toHaveClass('w-8')
-+  expect(screen.getByRole('button', { name: /Vibe/ })).toHaveClass(
++  expect(await screen.findByRole('button', { name: /Vibe/ })).toHaveClass(
 +    'w-8',
-+    'py-[3px]'
++    'py-px'
 +  )
 +  expect(bars.item(0)).toHaveAttribute('aria-valuenow', '0.55')
 +  expect(bars.item(0)).toHaveAttribute('aria-valuemax', '1')
@@ -1048,7 +1048,7 @@ index 2ad50e2..b898a96 100644
      render(
 diff --git a/web/src/features/channels/components/balance-custom-message.tsx b/web/src/features/channels/components/balance-custom-message.tsx
 new file mode 100644
-index 0000000..77946fd
+index 0000000..046c5a5
 --- /dev/null
 +++ b/web/src/features/channels/components/balance-custom-message.tsx
 @@ -0,0 +1,233 @@
@@ -1248,7 +1248,7 @@ index 0000000..77946fd
 +                  tabIndex={0}
 +                  aria-label={`${item.label} (${t('Click to update balance')})`}
 +                  title={t('Click to update balance')}
-+                  className='-my-[3px] inline-flex w-8 shrink-0 cursor-pointer items-center py-[3px]'
++                  className='-my-px inline-flex w-8 shrink-0 cursor-pointer items-center py-px'
 +                  onClick={(event) => {
 +                    event.stopPropagation()
 +                    props.onRefresh?.()

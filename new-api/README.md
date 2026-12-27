@@ -218,7 +218,7 @@ Component items (up to 20 valid items; invalid items are skipped):
 - `{ "type": "text", "text": "...", "color"?: Color }` — a plain text line.
 - `{ "type": "progress", "label": "...", "labelColor"?: NamedColor, "value": number, "mode"?: "remaining" | "used", "color"?: Color, "percentageText"?: string, "subText"?: string }`
   - Rendered as one row: colored `label` pill on the left, a short bar (`w-8`,
-    with a 2× vertical click hit area via `py-[3px] -my-[3px]`),
+    with extra vertical click padding `py-px -my-px`),
     percentage text (in the resolved bar color), then `subText` (muted text).
   - `label` (required, non-empty) uses a colored pill; `labelColor` defaults to
     `"primary"` and accepts `NamedColor` (`bg-<token>/10` with matching `text-*`
