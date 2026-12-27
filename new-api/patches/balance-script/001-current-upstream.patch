@@ -107,10 +107,10 @@ index 1d5557a..44b0521 100644
  	result, err := withBalanceTimeout(func() (channelBalanceResult, error) {
 diff --git a/controller/channel_balance_script.go b/controller/channel_balance_script.go
 new file mode 100644
-index 0000000..43aa015
+index 0000000..c7de8ee
 --- /dev/null
 +++ b/controller/channel_balance_script.go
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,521 @@
 +package controller
 +
 +import (
@@ -128,6 +128,7 @@ index 0000000..43aa015
 +	"time"
 +
 +	"github.com/MoeForge/moejs"
++	"github.com/QuantumNous/new-api/common"
 +	"github.com/QuantumNous/new-api/model"
 +	"github.com/QuantumNous/new-api/service"
 +)
@@ -151,7 +152,7 @@ index 0000000..43aa015
 +// updateChannelBalanceScript runs a user-defined JavaScript script that fetches
 +// the balance of a channel. The script sees one global, `newapi`:
 +//
-+//	newapi.environ.CHANNEL_BASE_URL / CHANNEL_KEY / CHANNEL_TYPE / CHANNEL_ID / CHANNEL_IS_MULTI_KEY
++//	newapi.environ.CHANNEL_BASE_URL / CHANNEL_KEY / CHANNEL_TYPE / CHANNEL_ID / CHANNEL_IS_MULTI_KEY / CHANNEL_USED_QUOTA / CHANNEL_QUOTA_PER_UNIT
 +//	newapi.fetch({url, method?, headers?, body?}) -> {status, headers, body} (http/https only)
 +//	newapi.state.get() / getRaw() / save(value) / saveRaw(string)
 +//	newapi.debug.log(...)  collected as the status message
@@ -272,6 +273,10 @@ index 0000000..43aa015
 +			"CHANNEL_TYPE":         strconv.Itoa(channel.Type),
 +			"CHANNEL_ID":           strconv.Itoa(channel.Id),
 +			"CHANNEL_IS_MULTI_KEY": isMultiKey,
++			"CHANNEL_USED_QUOTA":   strconv.FormatInt(channel.UsedQuota, 10),
++			"CHANNEL_QUOTA_PER_UNIT": strconv.FormatFloat(
++				common.QuotaPerUnit, 'f', -1, 64,
++			),
 +		},
 +		"state": map[string]any{
 +			"get":     moejs.NativeFunc(rt.stateGet),
@@ -629,10 +634,10 @@ index 0000000..43aa015
 +}
 diff --git a/controller/channel_balance_script_test.go b/controller/channel_balance_script_test.go
 new file mode 100644
-index 0000000..8f8e2a7
+index 0000000..9787ec6
 --- /dev/null
 +++ b/controller/channel_balance_script_test.go
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,100 @@
 +package controller
 +
 +import (
@@ -715,22 +720,23 @@ index 0000000..8f8e2a7
 +	t.Setenv("BALANCE_SCRIPT_TEST_ENV_KEY", "env-value-123")
 +	baseURL := "https://example.com"
 +	channel := &model.Channel{
-+		Type:    constant.ChannelTypeSub2API,
-+		BaseURL: &baseURL,
-+		Key:     "sk-test",
-+		Name:    "balance-script-env",
++		Type:      constant.ChannelTypeSub2API,
++		BaseURL:   &baseURL,
++		Key:       "sk-test",
++		Name:      "balance-script-env",
++		UsedQuota: 2500000,
 +	}
 +	require.NoError(t, model.DB.Create(channel).Error)
 +
 +	_, _, err := updateChannelBalanceScript(channel, `
-+		newapi.message.set(newapi.env.get(" BALANCE_SCRIPT_TEST_ENV_KEY ") + "|" + newapi.env.get("BALANCE_SCRIPT_TEST_UNSET_KEY"));
++		newapi.message.set(newapi.env.get(" BALANCE_SCRIPT_TEST_ENV_KEY ") + "|" + newapi.env.get("BALANCE_SCRIPT_TEST_UNSET_KEY") + "|" + newapi.environ.CHANNEL_USED_QUOTA);
 +		newapi.balance.set(1);
 +	`)
 +	require.NoError(t, err)
 +
 +	var fresh model.Channel
 +	require.NoError(t, model.DB.First(&fresh, channel.Id).Error)
-+	assert.Equal(t, "env-value-123|", fresh.GetOtherInfo()[balanceScriptOtherInfoKey])
++	assert.Equal(t, "env-value-123||2500000", fresh.GetOtherInfo()[balanceScriptOtherInfoKey])
 +}
 diff --git a/model/channel.go b/model/channel.go
 index 5d3109c..49328fb 100644
@@ -1550,10 +1556,10 @@ index 2043154..31352af 100644
              <ChannelQuickOptions
 diff --git a/web/src/features/channels/components/drawers/sections/balance-script-section.tsx b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
 new file mode 100644
-index 0000000..550279f
+index 0000000..b26efa7
 --- /dev/null
 +++ b/web/src/features/channels/components/drawers/sections/balance-script-section.tsx
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,192 @@
 +/*
 +Copyright (C) 2023-2026 QuantumNous
 +
@@ -1648,7 +1654,9 @@ index 0000000..550279f
 +CHANNEL_KEY: API key; multiple keys are joined with commas
 +CHANNEL_TYPE: channel type ID (string)
 +CHANNEL_ID: channel ID (string)
-+CHANNEL_IS_MULTI_KEY: "1" for multiple keys, otherwise "0"`}
++CHANNEL_IS_MULTI_KEY: "1" for multiple keys, otherwise "0"
++CHANNEL_USED_QUOTA: new-api built-in used quota (quota units, as string)
++CHANNEL_QUOTA_PER_UNIT: quota units per $1 (string, divide USED_QUOTA by this)`}
 +                    </pre>
 +                  </section>
 +                  <section className='space-y-2'>

@@ -120,6 +120,8 @@ Channel input parameters:
 | `CHANNEL_TYPE` | Channel type integer, as string |
 | `CHANNEL_ID` | Channel ID, as string |
 | `CHANNEL_IS_MULTI_KEY` | `"1"` if multi-key channel, `"0"` otherwise |
+| `CHANNEL_USED_QUOTA` | new-api's built-in channel used quota (same `channel.used_quota` as the Used badge), as string |
+| `CHANNEL_QUOTA_PER_UNIT` | Quota units per USD (`common.QuotaPerUnit`, default `"500000"`), as string; USD = `CHANNEL_USED_QUOTA / CHANNEL_QUOTA_PER_UNIT` |
 
 ### `newapi.fetch(options)` — The Only Way Out
 
