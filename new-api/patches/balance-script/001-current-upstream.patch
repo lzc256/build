@@ -2200,18 +2200,18 @@ index d044a45..ed9a44a 100644
      request: 'idle',
      other: 'idle',
 diff --git a/web/src/features/channels/lib/channel-form.ts b/web/src/features/channels/lib/channel-form.ts
-index 75768c7..81f227c 100644
+index 45395c1..b5d53f7 100644
 --- a/web/src/features/channels/lib/channel-form.ts
 +++ b/web/src/features/channels/lib/channel-form.ts
-@@ -308,6 +308,7 @@ export const channelFormSchema = z
-       .record(z.string(), z.unknown())
-       .nullable()
-       .optional(),
-+    balance_script: z.string().optional(),
-   })
-   .superRefine((data, ctx) => {
-     if (
-@@ -512,6 +513,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
+@@ -304,6 +304,7 @@ const channelFormShape = {
+   plugin_routes: z.record(z.string(), z.boolean()).optional(),
+   // Their values as typed, null until edited (not sent to backend)
+   plugin_config_draft: z.record(z.string(), z.unknown()).nullable().optional(),
++  balance_script: z.string().optional(),
+ }
+ 
+ const channelFormBaseSchema = z.object(channelFormShape)
+@@ -519,6 +520,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
    plugin_config: {},
    plugin_routes: {},
    plugin_config_draft: null,
@@ -2219,7 +2219,7 @@ index 75768c7..81f227c 100644
  }
  
  // ============================================================================
-@@ -599,6 +601,7 @@ export function transformChannelToFormDefaults(
+@@ -606,6 +608,7 @@ export function transformChannelToFormDefaults(
    let advancedCustom = ''
    let pluginConfig: Record<string, unknown> = {}
    let pluginRoutes: Record<string, boolean> = {}
@@ -2227,7 +2227,7 @@ index 75768c7..81f227c 100644
  
    if (channel.settings) {
      try {
-@@ -642,6 +645,7 @@ export function transformChannelToFormDefaults(
+@@ -649,6 +652,7 @@ export function transformChannelToFormDefaults(
            )
          )
        }
@@ -2235,7 +2235,7 @@ index 75768c7..81f227c 100644
      } catch (error) {
        // eslint-disable-next-line no-console
        console.error('Failed to parse channel settings:', error)
-@@ -700,6 +704,7 @@ export function transformChannelToFormDefaults(
+@@ -707,6 +711,7 @@ export function transformChannelToFormDefaults(
      plugin_config: pluginConfig,
      plugin_routes: pluginRoutes,
      plugin_config_draft: null,
@@ -2243,7 +2243,7 @@ index 75768c7..81f227c 100644
    }
  }
  
-@@ -929,6 +934,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
+@@ -936,6 +941,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
      delete settingsObj.plugin_routes
    }
  
@@ -2258,13 +2258,13 @@ index 75768c7..81f227c 100644
  }
  
 diff --git a/web/src/features/channels/types.ts b/web/src/features/channels/types.ts
-index 0819492..797de70 100644
+index 79e3d6c..fc4920f 100644
 --- a/web/src/features/channels/types.ts
 +++ b/web/src/features/channels/types.ts
-@@ -153,6 +153,7 @@ export interface ChannelOtherSettings {
-   advanced_custom?: AdvancedCustomConfig
+@@ -154,6 +154,7 @@ export interface ChannelOtherSettings {
    /** The values of the bound plugin's channel settings (type 61). */
    plugin_config?: Record<string, unknown>
+   plugin_routes?: Record<string, boolean>
 +  balance_script?: string
  }
  
