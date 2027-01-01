@@ -1412,10 +1412,10 @@ index 0000000..2610126
 +  )
 +}
 diff --git a/web/src/features/channels/components/channels-columns.tsx b/web/src/features/channels/components/channels-columns.tsx
-index 736140e..3ff50fc 100644
+index 7f997b7..f70ac17 100644
 --- a/web/src/features/channels/components/channels-columns.tsx
 +++ b/web/src/features/channels/components/channels-columns.tsx
-@@ -89,12 +89,14 @@ import {
+@@ -90,12 +90,14 @@ import {
    isTagAggregateRow,
    type TagRow,
  } from '../lib'
@@ -1429,8 +1429,8 @@ index 736140e..3ff50fc 100644
 +import { BalanceCustomComponents } from './balance-custom-message'
  import { ChannelBalanceDetails } from './channel-balance-details'
  import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
- import { TaskPluginChannelBadge } from './channel-type-badge'
-@@ -357,6 +359,10 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+ import { ChannelStatusCell } from './channel-status'
+@@ -398,6 +400,10 @@ export function BalanceCell({ channel }: { channel: Channel }) {
    const usedQuota = channel.used_quota || 0
    const balanceQueryable = useChannelBalanceQueryable(channel)
    const detail = channel.balance_detail
@@ -1441,7 +1441,7 @@ index 736140e..3ff50fc 100644
    const usedPercent = getChannelBalanceUsedPercent(detail?.windows)
    const ownCurrency =
      detail?.amount != null &&
-@@ -507,13 +513,19 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+@@ -550,13 +556,19 @@ export function BalanceCell({ channel }: { channel: Channel }) {
        const response = await updateChannelBalance(channel.id)
        if (response.success && response.balance !== undefined) {
          toast.success(
@@ -1468,107 +1468,32 @@ index 736140e..3ff50fc 100644
          )
          void queryClient.invalidateQueries({
            queryKey: channelsQueryKeys.lists(),
-@@ -572,57 +584,83 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+@@ -624,6 +636,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
      />
    )
    const balanceQueryHint = balanceClickable && channel.type !== 57
 +  const hasCustomComponents = customBalanceMessage.kind === 'components'
  
+   const usedAmount = (
+     <Tooltip>
+@@ -672,6 +685,11 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+       />
+       <TooltipContent className='flex-col items-start'>
+         <p>{remainingTooltipLabel}</p>
++        {sensitiveVisible && customBalanceMessage.kind === 'text' && (
++          <p className='max-w-64 text-xs break-words whitespace-pre-wrap'>
++            {customBalanceMessage.text}
++          </p>
++        )}
+         {sensitiveVisible && balanceQueryHint && (
+           <ChannelBalanceDetails
+             result={detail}
+@@ -685,7 +703,20 @@ export function BalanceCell({ channel }: { channel: Channel }) {
+ 
    return (
      <TooltipProvider>
--      <div className='-ml-1.5 flex items-center gap-1'>
--        <Tooltip>
--          <TooltipTrigger
--            render={
--              <StatusBadge
--                label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
--                variant='neutral'
--                size='sm'
--                copyable={false}
--                showDot={false}
--                className='cursor-help'
--              />
--            }
--          />
--          <TooltipContent>
--            <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
--          </TooltipContent>
--        </Tooltip>
--        <Tooltip>
--          <TooltipTrigger
--            render={
--              isInferenceChannel ? (
--                <Button
--                  variant='ghost'
-+      {!hasCustomComponents && (
-+        <div
-+          data-slot='channel-balance-badges'
-+          className='-ml-1.5 flex items-center gap-1'
-+        >
-+          <Tooltip>
-+            <TooltipTrigger
-+              render={
-+                <StatusBadge
-+                  label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
-+                  variant='neutral'
-                   size='sm'
--                  className='h-auto rounded-full p-0'
--                  aria-haspopup='dialog'
--                  onClick={handleClickUpdate}
--                >
--                  {remainingBadge}
--                </Button>
--              ) : (
--                remainingBadge
--              )
-+                  copyable={false}
-+                  showDot={false}
-+                  className='cursor-help'
-+                />
-+              }
-+            />
-+            <TooltipContent>
-+              <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
-+            </TooltipContent>
-+          </Tooltip>
-+          <Tooltip>
-+            <TooltipTrigger
-+              render={
-+                isInferenceChannel ? (
-+                  <Button
-+                    variant='ghost'
-+                    size='sm'
-+                    className='h-auto rounded-full p-0'
-+                    aria-haspopup='dialog'
-+                    onClick={handleClickUpdate}
-+                  >
-+                    {remainingBadge}
-+                  </Button>
-+                ) : (
-+                  remainingBadge
-+                )
-+              }
-+            />
-+            <TooltipContent className='flex-col items-start'>
-+              <p>{remainingTooltipLabel}</p>
-+              {sensitiveVisible && customBalanceMessage.kind === 'text' && (
-+                <p className='max-w-64 text-xs break-words whitespace-pre-wrap'>
-+                  {customBalanceMessage.text}
-+                </p>
-+              )}
-+              {sensitiveVisible && balanceQueryHint && (
-+                <ChannelBalanceDetails
-+                  result={detail}
-+                  updatedTime={channel.balance_updated_time}
-+                />
-+              )}
-+              {balanceQueryHint && <p>{t('Click to update balance')}</p>}
-+            </TooltipContent>
-+          </Tooltip>
-+        </div>
-+      )}
-+
-+      {sensitiveVisible && hasCustomComponents && (
+-      {card ? (
++      {sensitiveVisible && hasCustomComponents ? (
 +        <div className='-ml-1.5'>
 +          <BalanceCustomComponents
 +            items={customBalanceMessage.items}
@@ -1578,25 +1503,13 @@ index 736140e..3ff50fc 100644
 +                    void handleClickUpdate()
 +                  }
 +                : undefined
-             }
-           />
--          <TooltipContent className='flex-col items-start'>
--            <p>{remainingTooltipLabel}</p>
--            {sensitiveVisible && balanceQueryHint && (
--              <ChannelBalanceDetails
--                result={detail}
--                updatedTime={channel.balance_updated_time}
--              />
--            )}
--            {balanceQueryHint && <p>{t('Click to update balance')}</p>}
--          </TooltipContent>
--        </Tooltip>
--      </div>
++            }
++          />
 +        </div>
-+      )}
- 
-       <CodexUsageDialog
-         open={codexUsageOpen}
++      ) : card ? (
+         <div className='col-span-2 grid min-w-0 grid-cols-subgrid'>
+           <div className='flex min-w-0 flex-col items-start gap-0.5'>
+             <span className='text-muted-foreground text-xs'>{t('Used')}</span>
 diff --git a/web/src/features/channels/components/dialogs/balance-query-dialog.tsx b/web/src/features/channels/components/dialogs/balance-query-dialog.tsx
 index 370ca26..b467ab0 100644
 --- a/web/src/features/channels/components/dialogs/balance-query-dialog.tsx

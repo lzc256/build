@@ -110,7 +110,7 @@ index 3ff50fc..4774340 100644
        {
          accessorKey: 'response_time',
 diff --git a/web/src/features/channels/components/channels-provider.tsx b/web/src/features/channels/components/channels-provider.tsx
-index 751f13e..7217c73 100644
+index c627bd9..7b175af 100644
 --- a/web/src/features/channels/components/channels-provider.tsx
 +++ b/web/src/features/channels/components/channels-provider.tsx
 @@ -25,7 +25,6 @@ import React, {
@@ -120,8 +120,8 @@ index 751f13e..7217c73 100644
 -  useEffect,
  } from 'react'
  
- import { useChannelUpstreamUpdates } from '../hooks/use-channel-upstream-updates'
-@@ -91,18 +90,12 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
+ import {
+@@ -98,18 +97,12 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
    const [enableTagMode, setEnableTagMode] = useState(() => {
      return localStorage.getItem('enable-tag-mode') === 'true'
    })
@@ -141,6 +141,6 @@ index 751f13e..7217c73 100644
 -    // Retain the existing ID-sort preference for returning users.
 -    localStorage.setItem('channels-id-sort', String(idSort))
 -  }, [idSort])
-   const [batchMode, setBatchMode] = useState(false)
-   const [sensitiveVisible, setSensitiveVisible] = useState(true)
-   const [priorityActionContainer, setPriorityActionContainer] =
+   const [viewMode, setViewMode] = useDataTableViewMode({
+     storageKey: 'channels:view-mode',
+     defaultMode: 'card',

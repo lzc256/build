@@ -472,26 +472,27 @@ index f35eb60fa..ae6a2aaa7 100644
            <TooltipTrigger
              render={
 diff --git a/web/src/features/channels/components/data-table-row-actions.tsx b/web/src/features/channels/components/data-table-row-actions.tsx
-index ffb199500..a7cfcf40a 100644
+index 24fc064..6a9c7be 100644
 --- a/web/src/features/channels/components/data-table-row-actions.tsx
 +++ b/web/src/features/channels/components/data-table-row-actions.tsx
-@@ -59,6 +59,7 @@ import {
+@@ -56,6 +56,8 @@ import {
  } from '@/lib/admin-permissions'
  import { useAuthStore } from '@/stores/auth-store'
  
 +import { ChannelArchiveMenuItem } from '../channel-archive'
++
  import {
    useChannelBalanceQueryable,
    useChannelModelFetchable,
-@@ -343,6 +344,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
-             </DropdownMenuItem>
-           )}
+@@ -323,6 +325,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
+           </DropdownMenuItem>
+         )}
  
-+          <ChannelArchiveMenuItem channel={channel} />
++        <ChannelArchiveMenuItem channel={channel} />
 +
-           {/* Manage Keys (only for multi-key channels) */}
-           {isMultiKey && (
-             <DropdownMenuItem onClick={handleManageKeys}>
+         {/* Manage Keys (only for multi-key channels) */}
+         {isMultiKey && (
+           <DropdownMenuItem onClick={handleManageKeys}>
 diff --git a/web/src/features/channels/constants.ts b/web/src/features/channels/constants.ts
 index c89dac42f..a154b83e4 100644
 --- a/web/src/features/channels/constants.ts
