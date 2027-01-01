@@ -117,10 +117,65 @@ for f in "$MAGPIE_DIR"/internal/pii/guard/levelzero/*.go; do
     esac
     cp "$f" "$GUARD_DST/levelzero/"
 done
-# Rewrite magpie's internal import to its new location under new-api.
+# Guard's CoreML first-open helper also uses magpie's edit.WriteAtomic and
+# proc.CommandContext. Those packages pull in much of magpie's CLI, so give
+# guard two small stdlib shims under internal/privacy instead.
+mkdir -p "$TARGET/internal/privacy/edit" "$TARGET/internal/privacy/proc"
+cat > "$TARGET/internal/privacy/edit/edit.go" <<'EOF'
+package edit
+
+import "os"
+
+// WriteAtomic writes data to path via a temp file in the same directory and
+// renames it into place, so a crash cannot leave a half-written file behind.
+func WriteAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(dirOf(path), ".tmp-write-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+func dirOf(path string) string {
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' {
+			return path[:i]
+		}
+	}
+	return "."
+}
+EOF
+cat > "$TARGET/internal/privacy/proc/proc.go" <<'EOF'
+package proc
+
+import (
+	"context"
+	"os/exec"
+	"time"
+)
+
+// CommandContext runs a subprocess with a bounded WaitDelay, matching
+// magpie's proc.CommandContext for the CoreML first-open helper.
+func CommandContext(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+EOF
+
+# Rewrite magpie's internal imports to their new location under new-api.
 find "$TARGET/internal/privacy" -type f -name '*.go' -print0 | \
     xargs -0 perl -pi -e \
-    's{github\.com/yetone/magpie/internal/lazyre}{github.com/QuantumNous/new-api/internal/privacy/lazyre}g; s{github\.com/yetone/magpie/internal/steady}{github.com/QuantumNous/new-api/internal/privacy/steady}g; s{github\.com/yetone/magpie/internal/fileid}{github.com/QuantumNous/new-api/internal/privacy/fileid}g; s{github\.com/yetone/magpie/internal/shelf}{github.com/QuantumNous/new-api/internal/privacy/shelf}g'
+    's{github\.com/yetone/magpie/internal/lazyre}{github.com/QuantumNous/new-api/internal/privacy/lazyre}g; s{github\.com/yetone/magpie/internal/steady}{github.com/QuantumNous/new-api/internal/privacy/steady}g; s{github\.com/yetone/magpie/internal/fileid}{github.com/QuantumNous/new-api/internal/privacy/fileid}g; s{github\.com/yetone/magpie/internal/shelf}{github.com/QuantumNous/new-api/internal/privacy/shelf}g; s{github\.com/yetone/magpie/internal/edit}{github.com/QuantumNous/new-api/internal/privacy/edit}g; s{github\.com/yetone/magpie/internal/proc}{github.com/QuantumNous/new-api/internal/privacy/proc}g'
 perl -pi -e \
     's{github\.com/yetone/magpie/internal/pii/guard/coreml}{github.com/QuantumNous/new-api/internal/privacy/guard/coreml}g; s{github\.com/yetone/magpie/internal/pii/guard/levelzero}{github.com/QuantumNous/new-api/internal/privacy/guard/levelzero}g' \
     "$GUARD_DST"/*.go
